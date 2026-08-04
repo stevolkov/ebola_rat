@@ -30,8 +30,8 @@ EbolaRAT requires Python3 and JAVA (or Android Studio)
 
 ## Installation
 ```
-git clone https://github.com/stevolkov/EbolaRAT.git
-cd EbolaRAT
+git clone https://github.com/stevolkov/ebola_rat.git
+cd ebola_rat
 pip install -r requirements.txt
 ```
 #### Note: 
