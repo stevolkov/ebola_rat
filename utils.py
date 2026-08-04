@@ -193,7 +193,7 @@ def shell(client):
         for i in msg[:-2]:
             print(i)   
         print(" ")
-        command = input("\033[1m\033[36mandroid@shell:~$\033[0m \033[1m")
+        command = input("\033[1m\033[36mebola@shell:~$\033[0m \033[1m")
         command = command+"\n"
         if command.strip() == "clear":
             client.send("test\n".encode("UTF-8"))
