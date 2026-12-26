@@ -263,7 +263,7 @@ et repasse dans sa boucle de reconnexion.
 | Fichier | Statut | Description |
 |---------|--------|-------------|
 | `multiclient_server.py` | **Nouveau** | `MultiClientServer`, `SessionManager`, `ClientSession`, `CommandRouter`, framing, reaper, logs, auth token. |
-| `ebolarat.py` | **Modifié** | `--shell` lance `MultiClientServer` (multi-client par défaut). `--legacy` garde `get_shell` mono-client. Ajout de `--token`, et `--ngrok` (tunnel TCP ngrok + serveur multi-client, avec `--build --ngrok` tout-en-un). |
+| `ebolarat.py` | **Modifié** | `--shell` lance `MultiClientServer` (multi-client par défaut). `--legacy` garde `get_shell` mono-client. Ajout de `--token`. |
 | `test_multiclient.py` | **Nouveau** | Test d'intégration automatisé (3 clients simulés + clients auto-reconnectés, 52 assertions : routage isolé, heartbeat, zombie/hello-nack, redémarrage serveur, sessions/labels/préfixes/`@`/`send`/`all`). |
 | `utils.py` | **Modifié** | Build Gradle de `Android_Code` (JDK 17/SDK 34), injection IP/port/icône/`--token` dans `config.java` puis restauration. |
 
@@ -370,10 +370,6 @@ set EBOLARAT_RECONNECT_GRACE=30
 
 # Mode legacy mono-client (texte brut, ancien protocole)
 python ebolarat.py --shell --legacy -i <IP> -p <PORT>
-
-# Avec ngrok (tunnel TCP, mode multi-client)
-python ebolarat.py --shell --ngrok -p 8888
-python ebolarat.py --build --ngrok -p 8888 -o app.apk -icon
 ```
 
 #### VPS / accès depuis Internet
@@ -392,6 +388,12 @@ python ebolarat.py --build --ngrok -p 8888 -o app.apk -icon
    PowerShell `Test-NetConnection <IP_PUBLIQUE> -Port 8888`
    (`TcpTestSucceeded : True`). Aucun client ne peut se connecter tant que
    ce test échoue ; l'APK n'y peut rien.
+   **VPS derrière un NAT fournisseur** (le VPS a une IP privée et une IP
+   publique mutualisée, aucun port entrant n'est redirigé) : demander au
+   fournisseur une redirection NAT d'un port public vers
+   `<IP_PRIVEE_DU_VPS>:8888` (ou héberger le serveur sur une machine ayant une
+   IP publique directe). Sans cette redirection, ni le pare-feu Windows ni
+   l'APK ne peuvent rendre le serveur joignable depuis Internet.
 3. **Compiler l'APK avec l'IP PUBLIQUE du VPS** (l'IP est compilée en dur
    dans `config.java`) :
    `python ebolarat.py --build -i <IP_PUBLIQUE> -p 8888 -o app.apk -icon`
@@ -405,51 +407,6 @@ python ebolarat.py --build --ngrok -p 8888 -o app.apk -icon
 5. Une fois la connexion établie, un redémarrage du serveur (même IP/port)
    n'exige aucun redémarrage du client : il se reconnecte seul en ≤ 30 s
    (généralement quelques secondes).
-
-#### Mode ngrok (sans port à ouvrir, fonctionne derrière NAT)
-
-Utile quand le serveur tourne sur un PC local ou un VPS derrière un NAT dont
-aucun port entrant n'est redirigé : l'agent ngrok ouvre une connexion sortante
-vers le cloud ngrok, qui relaie le TCP vers `127.0.0.1:<port local>`.
-
-Prérequis :
-1. `pip install pyngrok` (déjà dans `requirements.txt`).
-2. Compte ngrok gratuit + authtoken : `ngrok config add-authtoken <TOKEN>`
-   ou variable d'environnement `NGROK_AUTHTOKEN`.
-3. Antivirus : Windows Defender classe parfois `ngrok.exe` en PUA/riskware
-   et bloque/place en quarantaine le binaire. Autoriser l'agent ngrok dans
-   Windows Security (ou ajouter une exclusion) avant de lancer le tunnel.
-
-Commandes :
-```bash
-# Tout-en-un : serveur multi-client local + tunnel TCP ngrok + build APK + CLI
-# (-p = port local d'ecoute, defaut 8888 ; le port public est attribue par ngrok)
-python ebolarat.py --build --ngrok -p 8888 -o app.apk -icon
-python ebolarat.py --build --ngrok -p 8888 -o app.apk -icon --token <SECRET>
-
-# Tunnel + serveur seulement (affiche l'hote:port public et la commande de build)
-python ebolarat.py --shell --ngrok -p 8888
-```
-- `--build --ngrok` démarre le serveur sur `0.0.0.0:<port local>`, ouvre le
-  tunnel TCP ngrok, compile l'APK vers l'hôte public ngrok (hostname résolu par
-  Android) puis garde tunnel + serveur + CLI actifs jusqu'à `exit`/`Ctrl+C`.
-  Arrêter le processus coupe le tunnel et déconnecte les clients.
-- `-i` n'est pas utilisé pour le build avec `--ngrok` ; le port public est
-  celui fourni par ngrok, l'APK est recompilé automatiquement.
-- Sans `--build`, la sortie affiche la commande exacte à recopier, par ex.
-  `python ebolarat.py --build -i 0.tcp.ngrok.io -p 12345 -o app.apk -icon`.
-- Manuel équivalent :
-  ```bash
-  ngrok tcp 8888
-  python ebolarat.py --shell -p 8888
-  python ebolarat.py --build -i <hote_ngrok> -p <port_public_ngrok> -o app.apk -icon
-  ```
-- **Limite du plan gratuit** : l'adresse TCP publique change à chaque nouveau
-  lancement (`0.tcp.ngrok.io:<port aléatoire>`). Le tunnel doit rester actif et
-  l'APK doit être recompilé pour chaque nouvelle adresse. Pour une adresse
-  stable, il faut un « Reserved TCP address » ngrok payant (ou utiliser le VPS
-  avec redirection NAT). Une erreur `ERR_NGROK_4018` / authtoken est signalée
-  avec un message explicite, et l'échec du tunnel arrête proprement le serveur.
 
 ### Commandes CLI serveur
 ```
@@ -525,8 +482,6 @@ python ebolarat.py --build -i <IP> -p <PORT> -o app.apk --token <SECRET>
   ni de transfert `getFile`/`putFile`).
 - `getFile`/`putFile` du shell legacy ne sont pas portés dans le mode
   multi-client.
-- Le mode `--ngrok` passe encore par `utils.build` qui appelle `get_shell`
-  (legacy) ; à basculer sur `MultiClientServer` si nécessaire.
 - L'UI côté appareil reste **headless**. Les terminaux sont pilotés depuis la
   CLI serveur.
 - TLS non activé (TCP en clair) ; l'auth par token partagé est optionnelle.
