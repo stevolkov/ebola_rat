@@ -51,6 +51,8 @@ You must run Git bash with administrator privileges.
 * To get the control panel of the app dial `*#*#1337#*#*` (For now it has only two options `Restart Activity` and `Uninstall`)
 > Note: In order to use this feature in some devices you need to enable the option `display pop-up windows running in background` from the settings.
 
+> Note: the APK targets SDK 24 so it installs on Android 4.4+ up to Android 16 (Android 14+ blocks `targetSdk < 23`, Android 15/16 block `< 24`). On first launch, accept the system runtime-permission dialogs (SMS, call log, phone, location, camera, microphone, storage) so all commands work. The APK is signed with the versioned keystore `Android_Code/ebola-debug.keystore`, so every build keeps the same signature and updates install over previous versions.
+
 ### Available Modes
 * `--build` - for building the android apk 
 * `--shell` - getting an interactive shell of the device

