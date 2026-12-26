@@ -42,7 +42,14 @@ import java.nio.charset.StandardCharsets;
 public class TcpClient extends Thread {
     private static final String TAG = "TcpClientClass";
     private static final int CONNECT_TIMEOUT = 5000;
-    private static final int RECONNECT_DELAY_MS = 5000;
+    // [FIX] reconnexion : backoff exponentiel 3s -> 30s + jitter 0-2s
+    private static final int RECONNECT_BASE_DELAY_MS = 3000;
+    private static final int RECONNECT_MAX_DELAY_MS = 30000;
+    private static final long RECONNECT_JITTER_MS = 2000;
+    private static final int MAX_RECONNECT_ATTEMPTS_FOR_BACKOFF = 5;
+    // [FIX] timeout de lecture : le serveur envoie un ping toutes les 30s,
+    // si rien n'arrive pendant 90s la liaison est consideree morte.
+    private static final int READ_TIMEOUT_MS = 90000;
 
     private final Context context;
     private final Activity activity;
@@ -51,6 +58,8 @@ public class TcpClient extends Thread {
     private volatile OutputStream out;
     private volatile boolean running = false;
     private volatile boolean shellMode = false;
+    // [FIX] passe a true des que le serveur acquitte le hello (hello-ack)
+    private volatile boolean handshakeDone = false;
 
     // Dependances metier (instanciees une fois)
     private final functions functions;
@@ -86,18 +95,36 @@ public class TcpClient extends Thread {
     @Override
     public void run() {
         running = true;
+        int attempt = 0;
         while (running) {
             try {
                 connectAndLoop();
             } catch (Exception e) {
-                Log.e(TAG, "Connexion perdue, reconnexion dans " + RECONNECT_DELAY_MS + "ms", e);
+                Log.e(TAG, "Connexion perdue: " + e.getMessage());
+            }
+            // [FIX] si le handshake avait ete confirme pendant cette connexion,
+            // on reinitialise le backoff (la prochaine reconnexion repart a 3s).
+            if (handshakeDone) {
+                attempt = 0;
             }
             if (running) {
-                try {
-                    Thread.sleep(RECONNECT_DELAY_MS);
-                } catch (InterruptedException ignored) {
-                }
+                attempt++;
+                sleepBeforeReconnect(attempt);
             }
+        }
+    }
+
+    /** [FIX] Attente avant reconnexion : backoff exponentiel + jitter aleatoire. */
+    private void sleepBeforeReconnect(int attempt) {
+        int exp = Math.min(Math.max(attempt - 1, 0), MAX_RECONNECT_ATTEMPTS_FOR_BACKOFF);
+        long base = (long) Math.min((double) RECONNECT_MAX_DELAY_MS,
+                RECONNECT_BASE_DELAY_MS * Math.pow(2, exp));
+        long jitter = (long) (Math.random() * RECONNECT_JITTER_MS);
+        long total = base + jitter;
+        Log.d(TAG, "Reconnexion dans " + total + " ms (tentative " + attempt + ")");
+        try {
+            Thread.sleep(total);
+        } catch (InterruptedException ignored) {
         }
     }
 
@@ -111,35 +138,56 @@ public class TcpClient extends Thread {
     /* Connexion + boucle de lecture                                      */
     /* ------------------------------------------------------------------ */
     private void connectAndLoop() throws Exception {
-        socket = new Socket();
-        socket.connect(new InetSocketAddress(config.IP, Integer.parseInt(config.port)), CONNECT_TIMEOUT);
-        socket.setSoTimeout(0);
-        out = socket.getOutputStream();
+        // [FIX] nouvelle connexion -> nouvelle session : on repart d'un sessionId vide
+        // et d'un handshake non confirme.
+        sessionId = "";
+        handshakeDone = false;
 
-        // Handshake : identification du client vers le serveur
-        sendHello();
-
-        Log.d(TAG, "Connecte au serveur " + config.IP + ":" + config.port +
-                " (deviceId=" + deviceId + ")");
-
-        InputStream in = socket.getInputStream();
-        while (running && socket != null && !socket.isClosed()) {
+        try {
+            Socket s = new Socket();
+            // affectee tot pour que closeQuietly() ferme aussi en cas d'echec de connect
+            socket = s;
+            s.connect(new InetSocketAddress(config.IP, Integer.parseInt(config.port)), CONNECT_TIMEOUT);
+            // [FIX] timeout de lecture : si le serveur ne repond plus (ou plus de ping recu)
+            // pendant READ_TIMEOUT_MS, la lecture echoue -> reconnexion automatique.
+            s.setSoTimeout(READ_TIMEOUT_MS);
             try {
-                JsonFrame.Frame frame = JsonFrame.readFrame(in);
-                if (frame == null) {
-                    Log.d(TAG, "Serveur a ferme la connexion");
+                s.setKeepAlive(true);
+            } catch (Exception ignored) {
+            }
+            out = s.getOutputStream();
+
+            // Handshake : identification du client vers le serveur
+            sendHello();
+
+            Log.d(TAG, "Connecte au serveur " + config.IP + ":" + config.port +
+                    " (deviceId=" + deviceId + ")");
+
+            InputStream in = s.getInputStream();
+            while (running && socket == s && !s.isClosed()) {
+                try {
+                    JsonFrame.Frame frame = JsonFrame.readFrame(in);
+                    if (frame == null) {
+                        Log.d(TAG, "Serveur a ferme la connexion");
+                        break;
+                    }
+                    handleFrame(frame);
+                } catch (SocketTimeoutException e) {
+                    // [FIX] aucun octet recu pendant READ_TIMEOUT_MS (heartbeat perdu)
+                    // -> liaison consideree morte, on sort pour reconnecter.
+                    Log.w(TAG, "Timeout de lecture (" + READ_TIMEOUT_MS + " ms) : liaison consideree morte");
+                    break;
+                } catch (SocketException e) {
+                    Log.d(TAG, "Socket exception: " + e.getMessage());
+                    break;
+                } catch (Exception e) {
+                    Log.e(TAG, "Erreur lecture frame", e);
                     break;
                 }
-                handleFrame(frame);
-            } catch (SocketException e) {
-                Log.d(TAG, "Socket exception: " + e.getMessage());
-                break;
-            } catch (Exception e) {
-                Log.e(TAG, "Erreur lecture frame", e);
-                break;
             }
+        } finally {
+            closeQuietly();
         }
-        closeQuietly();
     }
 
     private void sendHello() throws Exception {
@@ -180,7 +228,24 @@ public class TcpClient extends Thread {
             } else if (frame.extra != null) {
                 sessionId = frame.extra.optString("sessionId", sessionId);
             }
+            // [FIX] handshake confirme : reinitialise le backoff de reconnexion
+            handshakeDone = true;
             Log.d(TAG, "hello-ack recu, sessionId=" + sessionId);
+            return;
+        }
+
+        // [FIX] handshake refuse par le serveur (token invalide, clientId deja connecte...) :
+        // fermer la socket pour forcer la boucle de reconnexion sans executer de shell.
+        if (action.equalsIgnoreCase("hello-nack")) {
+            Log.w(TAG, "hello-nack recu (" + payload + ") -> reconnexion");
+            closeQuietly();
+            return;
+        }
+
+        // [FIX] heartbeat : le serveur envoie "ping", le client repond "pong".
+        // Traite avant le mode shell pour ne jamais l'executer comme commande.
+        if (action.equalsIgnoreCase("ping")) {
+            sendResponse("pong", "");
             return;
         }
 

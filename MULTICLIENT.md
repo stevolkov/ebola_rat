@@ -31,14 +31,17 @@ serveur, chaque connexion disposant de son propre terminal de gestion isolé.
 
 | Classe | Fichier | Rôle |
 |--------|---------|------|
-| `MultiClientServer` | `multiclient_server.py` | Serveur principal. Boucle `accept()`, lance une `ClientSession` par connexion, thread reaper d'inactivité, CLI opérateur. |
+| `MultiClientServer` | `multiclient_server.py` | Serveur principal. Boucle `accept()`, lance une `ClientSession` par connexion, thread reaper d'inactivité, thread heartbeat (ping/pong), CLI opérateur. |
 | `SessionManager` | `multiclient_server.py` | Registre thread-safe : `Map<sessionId, ClientSession>` + `Map<clientId, sessionId>`. `add/bind_client/get/get_by_client/remove/list/count`. |
-| `ClientSession` | `multiclient_server.py` | Une connexion client isolée : socket, `clientId`, `sessionId`, état, `connected_at`, `last_activity`, `history` (logs propres), thread lecteur, verrou d'envoi. |
-| `CommandRouter` | `multiclient_server.py` | Route les frames reçues vers le bon terminal / affiche les réponses dans le terminal actif. |
+| `ClientSession` | `multiclient_server.py` | Une connexion client isolée : socket, `clientId`, `sessionId`, état, `connected_at`, `last_activity` (rafraîchi uniquement à la **réception** d'une frame), `history` (logs propres), thread lecteur, verrou d'envoi, `send_ping()`. |
+| `CommandRouter` | `multiclient_server.py` | Route les frames reçues vers le bon terminal / affiche les réponses dans le terminal actif. Ignore `pong` (heartbeat). |
 
 Bornes de sécurité : `MAX_SESSIONS` (500), `MAX_HEADER_SIZE` (1 MiB),
 `MAX_PAYLOAD_SIZE` (16 MiB), `HANDSHAKE_TIMEOUT` (15 s), `IDLE_TIMEOUT` (600 s
-par défaut, env `EBOLARAT_IDLE_TIMEOUT`).
+par défaut, env `EBOLARAT_IDLE_TIMEOUT`), `HEARTBEAT_INTERVAL` (30 s, env
+`EBOLARAT_HEARTBEAT_INTERVAL`), `RECONNECT_GRACE` (30 s, env
+`EBOLARAT_RECONNECT_GRACE`). `TCP_NODELAY` et `SO_KEEPALIVE` activés sur
+chaque socket acceptée.
 
 ### 1.3 Composants côté Android
 
@@ -46,9 +49,9 @@ par défaut, env `EBOLARAT_IDLE_TIMEOUT`).
 |--------|---------|------|
 | `DeviceIdManager` | `DeviceIdManager.java` (nouveau) | Génère un UUID au premier lancement, le persiste dans `SharedPreferences`. Un deviceId par appareil, indépendant de l'APK. |
 | `JsonFrame` | `JsonFrame.java` (nouveau) | Encodage/décodage des frames `[4 octets len][header JSON][payload]`. |
-| `TcpClient` | `TcpClient.java` (nouveau) | Remplace `tcpConnection` pour le nouveau protocole. Connexion + handshake + stockage du `sessionId` + lecture de frames en arrière-plan + dispatch + reconnexion automatique. |
+| `TcpClient` | `TcpClient.java` (nouveau) | Remplace `tcpConnection` pour le nouveau protocole. Connexion + handshake + stockage du `sessionId` + lecture de frames en arrière-plan + dispatch + reconnexion automatique avec backoff/jitter, timeout de lecture 90 s, `SO_KEEPALIVE`, réponse `pong` aux `ping`, fermeture sur `hello-nack`. |
 | `MainActivity` | `MainActivity.java` (modifié) | Lance `mainService` (foreground) puis `finish()`. Reste headless. |
-| `mainService` | `mainService.java` (modifié) | Démarre `TcpClient` dans un thread dédié (garde anti-doublon), `START_STICKY`. |
+| `mainService` | `mainService.java` (modifié) | Démarre `TcpClient` dans un thread dédié (garde anti-doublon), `START_STICKY`, `startForeground()` avec notification (obligatoire Android 8+). |
 | `CameraPreview` | `Payloads/CameraPreview.java` (modifié) | Ajout d'un `PhotoCallback` pour renvoyer l'image via une frame (`takepic-image`) sans écrire en brut sur la socket. L'ancien `startUp(int, OutputStream)` est conservé pour le legacy. |
 | `config` | `config.java` (modifié) | Ajout de `TOKEN` (token partagé optionnel). |
 | `tcpConnection` | `tcpConnection.java` | **Conservé** pour compatibilité legacy (mono-client, texte brut). Non supprimé. |
@@ -109,8 +112,17 @@ header).
 
 **Auth token optionnelle** : si le serveur est lancé avec `--token` ou
 `EBOLARAT_TOKEN`, le hello doit contenir le même `token`, sinon
-`hello-nack` + fermeture. Sans token serveur, un `clientId` déjà connecté est
-rejeté (anti-spoofing).
+`hello-nack` + fermeture. Avec un token valide, une reconnexion du même
+`clientId` remplace l'ancienne session (kick légitime).
+
+**Reconnexion sans token (session zombie)** : si un `clientId` est déjà
+connecté mais que sa session n'a reçu aucune frame depuis plus de
+`RECONNECT_GRACE` (30 s par défaut, env `EBOLARAT_RECONNECT_GRACE`), elle est
+considérée **zombie** (client disparu sans fin propre) : le serveur ferme
+l'ancienne session et accepte la nouvelle. Si la session existante est encore
+fraîche (< `RECONNECT_GRACE`), la nouvelle connexion reçoit `hello-nack` et
+est fermée. Le client Android, à la réception de `hello-nack`, ferme sa socket
+et repasse dans sa boucle de reconnexion.
 
 ### 2.3 Routage des commandes
 
@@ -126,6 +138,8 @@ rejeté (anti-spoofing).
 | Action (dérivée) | Réponse | Remarque |
 |------------------|---------|----------|
 | `hello` / `hello-ack` | ack | handshake + sessionId |
+| `hello-nack` | fermeture socket | token invalide ou clientId déjà connecté (session fraîche) |
+| `ping` / `pong` | `pong` | heartbeat serveur ↔ client ; `pong` n'est pas affiché/logué |
 | `deviceInfo` | `deviceinfo` | infos appareil |
 | `getIP` | `getip` | adresse IP |
 | `getMACAddress` | `getmacaddress` | adresse MAC |
@@ -157,6 +171,48 @@ rejeté (anti-spoofing).
   pas ; le reaper ferme toute session inactive depuis `IDLE_TIMEOUT` (600 s par
   défaut).
 
+### 2.6 Heartbeat et reconnexion robuste
+
+**Heartbeat serveur → client (détection de mort silencieuse)**
+
+- Le serveur envoie `action="ping"` toutes les `HEARTBEAT_INTERVAL` secondes
+  (30 s par défaut, env `EBOLARAT_HEARTBEAT_INTERVAL`) aux sessions `ACTIVE`.
+- Le client Android répond `action="pong"` (payload vide) avant tout autre
+  dispatch. Le `CommandRouter` ignore `pong` : rien n'est affiché ni stocké
+  dans l'historique.
+- `send_frame` ne rafraîchit **plus** `last_activity` (envoyer ne prouve pas que
+  le client est vivant) : seul l'arrivée d'une frame (`pong`, réponse,
+  commande…) le rafraîchit. Un client muet voit donc sa session fermée par le
+  reaper après `IDLE_TIMEOUT`.
+- Côté Android, la socket a un timeout de lecture `READ_TIMEOUT_MS = 90 s`
+  (3 intervalles de heartbeat) : si plus rien n'arrive, une
+  `SocketTimeoutException` est levée, la socket est fermée et la boucle de
+  reconnexion reprend.
+- `SO_KEEPALIVE` est activé des deux côtés (serveur et client) et
+  `TCP_NODELAY` côté serveur.
+
+**Reconnexion automatique côté Android**
+
+- À chaque connexion : `sessionId = ""`, `handshakeDone = false`, nouvelle
+  socket, handshake `hello`.
+- En cas d'échec (serveur arrêté, timeout, socket fermée, `hello-nack`),
+  attente avant reconnexion : **backoff exponentiel 3 s → 30 s maximum + jitter
+  aléatoire 0–2 s** (`RECONNECT_BASE_DELAY_MS = 3000`,
+  `RECONNECT_MAX_DELAY_MS = 30000`, 5 paliers max), plafonné par
+  `RECONNECT_JITTER_MS = 2000`. Le compteur est **réinitialisé dès que
+  `hello-ack` est reçu** (`handshakeDone = true`).
+- Si le serveur redémarre (même port/IP), les clients reviennent donc
+  automatiquement en au plus ~30 s + jitter, sans intervention. Chaque
+  reconnexion crée une nouvelle session côté serveur (nouveau `sessionId`).
+- Si une session zombie du même `clientId` est restée côté serveur, elle est
+  remplacée après `RECONNECT_GRACE` (voir §2.2) ; sinon le client reçoit
+  `hello-nack` et continue ses tentatives avec backoff, ce qui permet aussi le
+  cas de deux appareils clonés (même `deviceId`) : le premier connecté reste,
+  le second réessaie périodiquement.
+- Variables d'environnement serveur : `EBOLARAT_HEARTBEAT_INTERVAL` (défaut
+  30 s), `EBOLARAT_RECONNECT_GRACE` (défaut 30 s), `EBOLARAT_IDLE_TIMEOUT`
+  (défaut 600 s).
+
 ---
 
 ## 3. Fichiers modifiés et nouveaux fichiers
@@ -167,7 +223,7 @@ rejeté (anti-spoofing).
 |---------|--------|-------------|
 | `multiclient_server.py` | **Nouveau** | `MultiClientServer`, `SessionManager`, `ClientSession`, `CommandRouter`, framing, reaper, logs, auth token. |
 | `ebolarat.py` | **Modifié** | `--shell` lance `MultiClientServer` (multi-client par défaut). `--legacy` garde `get_shell` mono-client. Ajout de `--token`. |
-| `test_multiclient.py` | **Nouveau** | Test d'intégration automatisé (3 clients simulés, 22 assertions). |
+| `test_multiclient.py` | **Nouveau** | Test d'intégration automatisé (3 clients simulés + clients auto-reconnectés, 37 assertions : routage isolé, heartbeat, zombie/hello-nack, redémarrage serveur). |
 | `utils.py` | **Non modifié** | Conservé tel quel (helpers existants). |
 
 ### Côté Android (Java)
@@ -176,7 +232,7 @@ rejeté (anti-spoofing).
 |---------|--------|-------------|
 | `DeviceIdManager.java` | **Nouveau** | Génération/persistence du `deviceId` UUID dans `SharedPreferences`. |
 | `JsonFrame.java` | **Nouveau** | Encodage/décodage des frames protocole. |
-| `TcpClient.java` | **Nouveau** | Connexion, handshake, sessionId, dispatch `cmd`, takepic via frame, reconnexion. |
+| `TcpClient.java` | **Nouveau** | Connexion, handshake, sessionId, dispatch `cmd`, takepic via frame, reconnexion backoff+jitter, timeout lecture 90 s, ping→pong, `hello-nack`. |
 | `MainActivity.java` | **Modifié** | Lance `mainService` (foreground) puis `finish()`. |
 | `mainService.java` | **Modifié** | Démarre `TcpClient` (garde anti-doublon), `START_STICKY`. |
 | `Payloads/CameraPreview.java` | **Modifié** | Ajout du `PhotoCallback` (mode multi-client) ; legacy conservé. |
@@ -200,9 +256,18 @@ et vérifie :
 - routage isolé (`use client A` → `deviceInfo` reçu par A seul) ;
 - historique isolé par session ;
 - déconnexion de B sans impact sur A/C ;
-- reconnexion de B → nouvelle session, A/C inchangés.
+- reconnexion de B → nouvelle session, A/C inchangés ;
+- heartbeat ping/pong (`HEARTBEAT_INTERVAL` abaissé à 0,5 s) : le client reçoit
+  `ping`, répond `pong`, `last_activity` est rafraîchi, `pong` n'apparaît pas
+  dans l'historique ;
+- doublon frais du même `clientId` → `hello-nack`, session d'origine intacte ;
+- session zombie (> `RECONNECT_GRACE`) → remplacée par la nouvelle connexion
+  sans token, sans que le `ping` sans réponse ne rafraîchisse `last_activity` ;
+- arrêt puis redémarrage du serveur : 3 faux clients avec boucle de
+  reconnexion automatique reviennent, reçoivent `hello-ack`, et une commande
+  routée vers l'un d'eux aboutit dans sa session.
 
-Résultat attendu : `=== RESULTAT : 22/22 tests passes ===` et code de sortie 0.
+Résultat attendu : `=== RESULTAT : 37/37 tests passes ===` et code de sortie 0.
 
 ### 4.2 Test manuel avec 3 appareils
 
@@ -227,6 +292,7 @@ Résultat attendu : `=== RESULTAT : 22/22 tests passes ===` et code de sortie 0.
 | 9 | Déconnecter B (mode avion / tuer l'app) | Session B retirée ; A et C restent connectés ; `sessions` affiche 2. |
 | 10 | Redémarrer B | B se reconnecte avec un **nouveau sessionId** ; A/C inchangés. |
 | 11 | `bye client <deviceId_A>` | Déconnexion propre de A ; B et C connectés. |
+| 12 | Arrêter puis relancer le serveur | B et C (et A s'il est relancé) retentent automatiquement et reviennent avec un nouveau `sessionId` en ~3–32 s. |
 
 Note : en mode `shell`, taper `exit` au CLI arrête le **serveur** ; pour quitter
 le shell du client, utiliser `raw exit`.
@@ -248,6 +314,12 @@ export EBOLARAT_TOKEN=<SECRET> (Linux)
 
 # Timeout d'inactivite (secondes, defaut 600)
 set EBOLARAT_IDLE_TIMEOUT=300
+
+# Heartbeat ping/pong (secondes, defaut 30)
+set EBOLARAT_HEARTBEAT_INTERVAL=30
+
+# Grace avant remplacement d'une session zombie sans token (secondes, defaut 30)
+set EBOLARAT_RECONNECT_GRACE=30
 
 # Mode legacy mono-client (texte brut, ancien protocole)
 python ebolarat.py --shell --legacy -i <IP> -p <PORT>
@@ -272,8 +344,26 @@ exit / quit               Arrete le serveur
 ```
 
 ### Android
-- Générer l'APK comme auparavant (`--build`).
-- Le même APK s'installe sur tous les appareils ; chaque appareil s'identifie par son propre `deviceId`.
+```bash
+# Compilation directe du projet Android_Code (plus besoin de Compiled_apk)
+python ebolarat.py --build -i <IP> -p <PORT> -o app.apk
+
+# Avec token embarque dans l'APK (config.TOKEN) pour l'auth serveur
+python ebolarat.py --build -i <IP> -p <PORT> -o app.apk --token <SECRET>
+```
+
+- Depuis la mise a jour Gradle (AGP 8.5, Gradle 8.9, compileSdk 34), `--build`
+  compile **`Android_Code`** directement avec Gradle : l'IP, le port, l'icone
+  (et `--token` si fourni) sont injectes dans `config.java`, l'APK est copie
+  vers `-o`, puis `config.java` est restaure.
+- Prerequis : **JDK 17** et un **SDK Android** (plateforme 34 + build-tools).
+  `ANDROID_HOME` / `ANDROID_SDK_ROOT`, `C:\android-sdk` ou
+  `%LOCALAPPDATA%\Android\Sdk` sont detectes automatiquement.
+- L'APK produit est un APK **debug** deja signe (installable directement).
+- L'ancienne methode apktool (`Compiled_apk/smali/.../config.smali`) reste
+  utilisee si le dossier `Compiled_apk` existe ; sinon le build passe par Gradle
+  (c'etait la cause de l'erreur `No such file or directory: Compiled_apk\...`).
+- Le meme APK s'installe sur tous les appareils ; chaque appareil s'identifie par son propre `deviceId`.
 
 ---
 

@@ -88,6 +88,13 @@ DEFAULT_HOST = "0.0.0.0"
 HANDSHAKE_TIMEOUT = 15.0          # secondes pour recevoir le hello
 IDLE_TIMEOUT = float(os.environ.get("EBOLARAT_IDLE_TIMEOUT", "600"))  # 10 min par defaut
 
+# [FIX] Heartbeat serveur -> client : ping periodique aux sessions ACTIVE.
+# Le client repond "pong" ; seule la RECEPTION d'une frame rafraichit last_activity.
+HEARTBEAT_INTERVAL = float(os.environ.get("EBOLARAT_HEARTBEAT_INTERVAL", "30"))
+# [FIX] Reconnexion : sans token, une session du meme clientId inactive depuis plus
+# de RECONNECT_GRACE secondes est consideree zombie et remplacee par la nouvelle.
+RECONNECT_GRACE = float(os.environ.get("EBOLARAT_RECONNECT_GRACE", "30"))
+
 # [FIX] Verrou d'affichage : evite que les threads lecteurs ecrivent en meme temps
 #       que le prompt CLI (lignes melangees).
 _PRINT_LOCK = threading.Lock()
@@ -281,12 +288,20 @@ class ClientSession:
         try:
             with self._send_lock:
                 self.conn.sendall(frame)
-            self.last_activity = time.time()
+            # [FIX] envoyer ne prouve pas que le client est vivant : on ne rafraichit
+            # PLUS last_activity ici (seule la reception d'une frame le fait, ex: pong).
             return True
         except Exception as e:
             print(stdOutput("error") + f"send_frame erreur session={self.session_id}: {e}")
             self.stop()
             return False
+
+    def send_ping(self):
+        """[FIX] Heartbeat : envoie une frame ping au client (sans toucher last_activity)."""
+        if not self.is_alive() or self.state != STATE_ACTIVE:
+            return False
+        return self.send_frame(self.client_id or "", self.session_id, "ping",
+                               "command", b"")
 
     def send_text(self, text, action="cmd", ftype="command"):
         return self.send_frame(self.client_id or "", self.session_id, action,
@@ -411,6 +426,15 @@ class ClientSession:
                     print(stdOutput("warning") +
                           f"Reconnexion legitime de clientId={client_id} : kick ancienne session")
                 existing.stop()
+            elif (time.time() - existing.last_activity) > RECONNECT_GRACE:
+                # [FIX] session zombie sans token : le client a disparu (pas de pong,
+                # plus d'activite depuis > RECONNECT_GRACE) mais sa session existe
+                # encore -> on la remplace par la nouvelle connexion.
+                with _PRINT_LOCK:
+                    print(stdOutput("warning") +
+                          f"Session zombie remplacee pour clientId={client_id} "
+                          f"(inactive depuis {time.time() - existing.last_activity:.1f}s)")
+                existing.stop()
             else:
                 self._send_error("hello-nack",
                                  f"clientId {client_id} already connected")
@@ -474,6 +498,11 @@ class CommandRouter:
             # Deja gere par _handle_handshake, on ignore ici
             return
 
+        # [FIX] heartbeat : "pong" confirme simplement la vie du client (last_activity
+        # est deja rafraichi a la reception). On n'affiche rien, on ne pollue pas l'historique.
+        if action == "pong":
+            return
+
         # Si le serveur a un terminal actif, on affiche la reponse du client dans ce terminal
         active = self.server.active_session
         if active and active.session_id == session.session_id:
@@ -500,6 +529,7 @@ class MultiClientServer:
         self._accept_thread = None
         self._cli_thread = None
         self._reaper_thread = None
+        self._heartbeat_thread = None
         # [FIX] timeout d'inactivite configurable via EBOLARAT_IDLE_TIMEOUT
         self.idle_timeout = float(os.environ.get("EBOLARAT_IDLE_TIMEOUT", str(IDLE_TIMEOUT)))
 
@@ -521,6 +551,10 @@ class MultiClientServer:
         self._reaper_thread = threading.Thread(target=self._reaper_loop, daemon=True,
                                                name="idle-reaper")
         self._reaper_thread.start()
+        # [FIX] heartbeat : ping periodique des sessions ACTIVE (ping/pong)
+        self._heartbeat_thread = threading.Thread(target=self._heartbeat_loop, daemon=True,
+                                                  name="heartbeat")
+        self._heartbeat_thread.start()
         print(banner())
         print(stdOutput("success") +
               f"Serveur multiclient ecoute sur {self.host}:{self.port}")
@@ -573,6 +607,11 @@ class MultiClientServer:
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except Exception:
                 pass
+            # [FIX] SO_KEEPALIVE : detecte les clients disparus cote OS (Wi-Fi coupe...)
+            try:
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            except Exception:
+                pass
 
             try:
                 session = ClientSession(conn, addr, self.manager, self)
@@ -592,10 +631,8 @@ class MultiClientServer:
     def _reaper_loop(self):
         """Ferme periodiquement les sessions sans activite (timeout)."""
         while not self._stop.is_set():
-            try:
-                time.sleep(5.0)
-            except Exception:
-                pass
+            if self._stop.wait(5.0):
+                break
             now = time.time()
             for session in self.manager.list_sessions():
                 if not session.is_alive():
@@ -607,6 +644,25 @@ class MultiClientServer:
                               f"Timeout inactivite ({int(self.idle_timeout)}s) : "
                               f"fermeture session={session.session_id} clientId={session.client_id}")
                     session.stop()
+
+    # --- heartbeat ping/pong -------------------------------------------------
+    def _heartbeat_loop(self):
+        """[FIX] Envoie un ping periodique aux sessions ACTIVE.
+
+        Le client repond pong ; la reception du pong rafraichit last_activity.
+        Si le client ne repond plus, le reaper finira par fermer la session.
+        """
+        last_ping = 0.0
+        while not self._stop.is_set():
+            interval = max(0.1, float(HEARTBEAT_INTERVAL))
+            now = time.time()
+            if now - last_ping >= interval:
+                for session in self.manager.list_sessions():
+                    if session.state == STATE_ACTIVE and session.is_alive():
+                        session.send_ping()
+                last_ping = now
+            # attente reactive (arret rapide) meme si interval est grand
+            self._stop.wait(min(1.0, interval))
 
     # --- reception de frame -------------------------------------------------
     def on_frame_received(self, session, header, payload):

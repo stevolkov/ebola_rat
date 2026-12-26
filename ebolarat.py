@@ -57,10 +57,12 @@ if args.build:
         domain, port = tcp_tunnel.public_url[6:].split(":")
         ip = socket.gethostbyname(domain)
         print(stdOutput("info") + "\033[1mTunnel_IP: %s PORT: %s" % (ip, port))
-        build(ip, port, args.output, True, port_, icon)
+        if not build(ip, port, args.output, True, port_, icon, token=args.token):
+            sys.exit(1)
     else:
         if args.ip and args.port:
-            build(args.ip, port_, args.output, False, None, icon)
+            if not build(args.ip, port_, args.output, False, None, icon, token=args.token):
+                sys.exit(1)
         else:
             print(stdOutput("error") + "\033[1mArguments Missing")
 

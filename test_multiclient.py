@@ -20,6 +20,7 @@ import os
 import sys
 import json
 import time
+import random
 import socket
 import struct
 import threading
@@ -112,7 +113,10 @@ class FakeClient:
                 text = payload.decode("utf-8", "ignore")
                 with self.lock:
                     self.received.append((action, text))
-                if action == "cmd" and self.auto_reply:
+                if action == "ping" and self.auto_reply:
+                    # [FIX] heartbeat : repondre pong au serveur
+                    self.send_frame("pong", "")
+                elif action == "cmd" and self.auto_reply:
                     # Reponse automatique propre au device (permet de tester l'isolation)
                     self.send_frame("deviceinfo", "reply-from-" + self.device_id)
         except Exception:
@@ -149,6 +153,120 @@ def wait_until(pred, timeout=5.0, step=0.05):
     return False
 
 
+class ReconnectingFakeClient:
+    """Faux client avec boucle de reconnexion auto (simule le TcpClient Android)."""
+
+    def __init__(self, port, device_id, model):
+        self.port = port
+        self.device_id = device_id
+        self.model = model
+        self.received = []
+        self.lock = threading.Lock()
+        self.sock = None
+        self.connections = 0
+        self._stop = False
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def _send(self, sock, action, payload=b""):
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        header = {
+            "clientId": self.device_id,
+            "sessionId": "",
+            "action": action,
+            "type": "command",
+            "payloadLength": len(payload),
+            "ts": int(time.time() * 1000),
+        }
+        hb = json.dumps(header).encode("utf-8")
+        sock.sendall(struct.pack("!I", len(hb)) + hb + payload)
+
+    @staticmethod
+    def _read_exact(sock, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                return None
+            buf += chunk
+        return buf
+
+    def _connect_once(self):
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=2)
+        sock.settimeout(5.0)
+        self.sock = sock
+        self.connections += 1
+        try:
+            self._send(sock, "hello", json.dumps({
+                "clientId": self.device_id,
+                "action": "hello",
+                "info": {"model": self.model, "sdk": "99", "manufacturer": "Fake"},
+            }))
+            while not self._stop:
+                lb = self._read_exact(sock, 4)
+                if lb is None:
+                    break
+                hl = struct.unpack("!I", lb)[0]
+                hb = self._read_exact(sock, hl)
+                if hb is None:
+                    break
+                header = json.loads(hb.decode("utf-8"))
+                pl = header.get("payloadLength", 0)
+                payload = self._read_exact(sock, pl) if pl > 0 else b""
+                if payload is None:
+                    break
+                action = header.get("action", "")
+                text = payload.decode("utf-8", "ignore")
+                with self.lock:
+                    self.received.append((action, text))
+                if action == "ping":
+                    self._send(sock, "pong", "")
+                elif action == "cmd":
+                    self._send(sock, "deviceinfo", "reply-from-" + self.device_id)
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            if self.sock is sock:
+                self.sock = None
+
+    def _loop(self):
+        attempt = 0
+        while not self._stop:
+            try:
+                self._connect_once()
+                attempt = 0
+            except Exception:
+                pass
+            if self._stop:
+                break
+            attempt += 1
+            delay = min(1.0, 0.2 * (2 ** min(attempt, 3))) + random.random() * 0.1
+            time.sleep(delay)
+
+    def wait_for(self, action, count=1, timeout=5.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            with self.lock:
+                found = [p for (a, p) in self.received if a == action]
+            if len(found) >= count:
+                return found
+            time.sleep(0.05)
+        return []
+
+    def close(self):
+        self._stop = True
+        try:
+            if self.sock is not None:
+                self.sock.close()
+        except Exception:
+            pass
+
+
 def main():
     port = free_port()
     server = ms.MultiClientServer(host="127.0.0.1", port=port, auth_token=None)
@@ -156,6 +274,9 @@ def main():
 
     a = b = c = None
     b2 = None
+    server2 = None
+    extra_clients = []
+    auto_clients = []
     try:
         # --- 1. Trois connexions simultanees ---
         print("\n[1] Connexion simultanee de 3 clients")
@@ -263,13 +384,118 @@ def main():
             check("A ne recoit rien de plus", a.count_action("cmd") == 1)
             check("C ne recoit rien de plus", c.count_action("cmd") == 1)
 
+        # --- 7. Heartbeat ping/pong ---
+        print("\n[7] Heartbeat ping/pong")
+        ms.HEARTBEAT_INTERVAL = 0.5
+        pings = a.wait_for("ping", 1, 4.0)
+        check("le serveur envoie 'ping' aux sessions ACTIVE", len(pings) >= 1,
+              f"pings={len(pings)}")
+        baseline = sess_a.last_activity
+        # le pong du client doit rafraichir last_activity (via la reception serveur)
+        refreshed = wait_until(lambda: sess_a.last_activity > baseline, 3.0)
+        check("le pong du client rafraichit last_activity", refreshed,
+              f"baseline={baseline} now={sess_a.last_activity}")
+        check("les pongs ne polluent pas l'historique/affichage",
+              not any(act == "pong" for (_, act, _) in sess_a.history),
+              f"history={list(sess_a.history)}")
+
+        # --- 8. Doublon frais -> hello-nack ; session zombie -> remplacee ---
+        print("\n[8] Doublon frais vs session zombie")
+        dup = FakeClient(port, "device-A", "DupA")
+        extra_clients.append(dup)
+        dup.start()
+        nacks = dup.wait_for("hello-nack", 1, 3.0)
+        check("doublon frais du meme clientId -> hello-nack", len(nacks) >= 1,
+              f"received={dup.received}")
+        check("la session d'origine n'est pas perturbee",
+              server.manager.get_by_client("device-A") is sess_a and sess_a.is_alive())
+
+        z = FakeClient(port, "device-Z", "Z")
+        extra_clients.append(z)
+        z.auto_reply = False  # ne repond pas aux pings -> session muette/zombie
+        z.start()
+        z_ok = wait_until(lambda: server.manager.get_by_client("device-Z") is not None, 4.0)
+        sess_z = server.manager.get_by_client("device-Z") if z_ok else None
+        check("session Z creee", sess_z is not None)
+        if sess_z is not None:
+            stale = time.time() - (ms.RECONNECT_GRACE + 30)
+            sess_z.last_activity = stale
+            time.sleep(1.3)  # au moins 2 intervalles de heartbeat : ping sans pong
+            check("sans pong, last_activity ne bouge pas (ping n'est pas une activite)",
+                  abs(sess_z.last_activity - stale) < 0.01 and
+                  server.manager.get_by_client("device-Z") is sess_z,
+                  f"last_activity={sess_z.last_activity} stale={stale}")
+            z2 = FakeClient(port, "device-Z", "Z2")
+            extra_clients.append(z2)
+            z2.start()
+            replaced = wait_until(
+                lambda: (server.manager.get_by_client("device-Z") is not None and
+                         server.manager.get_by_client("device-Z") is not sess_z), 4.0)
+            new_sess_z = server.manager.get_by_client("device-Z")
+            check("session zombie (> RECONNECT_GRACE) remplacee sans token",
+                  replaced and new_sess_z is not None and
+                  new_sess_z.session_id != sess_z.session_id,
+                  f"old={sess_z.session_id} new={getattr(new_sess_z, 'session_id', None)}")
+            check("l'ancienne session zombie est fermee", not sess_z.is_alive())
+            check("le nouveau client Z2 recoit hello-ack", bool(z2.wait_for("hello-ack", 1, 3.0)))
+
+        # --- 9. Arret / redemarrage serveur : reconnexion auto des clients ---
+        print("\n[9] Arret puis redemarrage du serveur")
+        for cl in (a, b, c, b2) + tuple(extra_clients):
+            if cl is not None:
+                try:
+                    cl.close()
+                except Exception:
+                    pass
+        a = b = c = b2 = None
+        extra_clients = []
+        server.stop()
+        time.sleep(0.3)
+
+        for idx in (1, 2, 3):
+            rc = ReconnectingFakeClient(port, f"auto-{idx}", f"AutoModel{idx}")
+            auto_clients.append(rc)
+            rc.start()
+        time.sleep(0.6)  # les clients tentent de se connecter serveur eteint
+
+        server2 = ms.MultiClientServer(host="127.0.0.1", port=port, auth_token=None)
+        server2.start()
+        back = wait_until(
+            lambda: server2.manager.count() == 3 and all(
+                server2.manager.get_by_client(f"auto-{i}") is not None for i in (1, 2, 3)),
+            8.0)
+        check("les 3 clients reviennent apres redemarrage serveur", back,
+              f"count={server2.manager.count()}")
+        check("les 3 clients ont recu hello-ack apres reconnexion",
+              all(bool(rc.wait_for("hello-ack", 1, 2.0)) for rc in auto_clients))
+        check("chaque client a bien tente puis reussi une reconnexion",
+              all(rc.connections >= 1 for rc in auto_clients),
+              f"connections={[rc.connections for rc in auto_clients]}")
+
+        s_auto2 = server2.manager.get_by_client("auto-2")
+        if s_auto2 is not None:
+            server2.set_active_session(s_auto2.session_id)
+            server2.send_to_active("deviceInfo")
+            got = auto_clients[1].wait_for("cmd", 1, 3.0)
+            check("commande routee vers auto-2 apres reconnexion",
+                  len(got) >= 1 and got[-1].strip() == "deviceInfo", f"got={got}")
+            wait_until(lambda: len(s_auto2.history) > 0, 3.0)
+            check("reponse de auto-2 enregistree dans sa session",
+                  any("reply-from-auto-2" in h[2] for h in s_auto2.history),
+                  f"history={list(s_auto2.history)}")
+
     finally:
-        for client in (a, b, c, b2):
+        for client in (a, b, c, b2, *extra_clients, *auto_clients):
             if client is not None:
                 try:
                     client.close()
                 except Exception:
                     pass
+        if server2 is not None:
+            try:
+                server2.stop()
+            except Exception:
+                pass
         server.stop()
 
     passed = sum(1 for _, ok in RESULTS if ok)

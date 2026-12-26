@@ -1,11 +1,13 @@
 package com.example.reverseshell2;
 
+import android.app.Notification;
 import android.app.Service;
 import android.content.Intent;
 import android.os.IBinder;
 import android.util.Log;
 
 import androidx.annotation.Nullable;
+import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 
 /**
@@ -26,6 +28,20 @@ public class mainService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         Log.d(TAG, "in");
+
+        // [FIX] MainActivity demarre via startForegroundService() : sur Android 8+
+        // le service doit appeler startForeground() sous 5 s sinon crash ANR.
+        try {
+            new functions(null).createNotiChannel(getApplicationContext());
+            Notification notification = new NotificationCompat.Builder(getApplicationContext(), "channelid")
+                    .setContentTitle("Service")
+                    .setContentText("Running")
+                    .setSmallIcon(R.drawable.ic_launcher_foreground)
+                    .build();
+            startForeground(1337, notification);
+        } catch (Exception e) {
+            Log.e(TAG, "startForeground error", e);
+        }
 
         // [FIX] garde anti-doublon : START_STICKY peut rappeler onStartCommand,
         // ne pas empiler plusieurs TcpClient / connexions.
