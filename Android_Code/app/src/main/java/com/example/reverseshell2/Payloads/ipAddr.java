@@ -11,17 +11,27 @@ public class ipAddr {
     public static String getMACAddress(String interfaceName) {
         try {
             List<NetworkInterface> interfaces = Collections.list(NetworkInterface.getNetworkInterfaces());
+            String fallback = null;
             for (NetworkInterface intf : interfaces) {
                 if (interfaceName != null) {
                     if (!intf.getName().equalsIgnoreCase(interfaceName)) continue;
                 }
                 byte[] mac = intf.getHardwareAddress();
-                if (mac==null) return "";
+                // [FIX] l'ancien code faisait "return """ des le premier lien sans MAC
+                // (ex. lo) : on ignore ces interfaces et on garde le premier MAC valide.
+                if (mac == null || mac.length == 0) continue;
                 StringBuilder buf = new StringBuilder();
-                for (byte aMac : mac) buf.append(String.format("%02X:",aMac));
-                if (buf.length()>0) buf.deleteCharAt(buf.length()-1);
-                return buf.toString();
+                for (byte aMac : mac) buf.append(String.format("%02X:", aMac));
+                if (buf.length() > 0) buf.deleteCharAt(buf.length() - 1);
+                String name = intf.getName() == null ? "" : intf.getName().toLowerCase();
+                if (name.startsWith("wlan") || name.startsWith("eth") || name.startsWith("en")) {
+                    return buf.toString();
+                }
+                if (fallback == null) {
+                    fallback = buf.toString();
+                }
             }
+            return fallback == null ? "" : fallback;
         } catch (Exception ignored) { }
         return "";
     }

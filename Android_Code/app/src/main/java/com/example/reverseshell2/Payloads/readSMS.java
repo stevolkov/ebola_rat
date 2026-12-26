@@ -9,37 +9,52 @@ import java.util.Date;
 public class readSMS {
     Context context;
 
-    public readSMS(Context context){
+    public readSMS(Context context) {
         this.context = context;
     }
 
-
+    /**
+     * [FIX] curseur ferme, permissions/erreurs gerees, date SMS en millisecondes
+     * (l'ancien code multipliait par 1000 une valeur deja en ms) et message clair
+     * si la boite est vide.
+     */
     public String readSMSBox(String box) {
-        Uri SMSURI = Uri.parse("content://sms/"+box);
-        Cursor cur = context.getContentResolver().query(SMSURI, null, null, null,null);
-        String sms = "";
+        Uri SMSURI = Uri.parse("content://sms/" + box);
+        Cursor cur = null;
         try {
-            if (cur.moveToFirst()) {
-                for (int i = 0; i < cur.getCount(); ++i) {
-                    String iterator = String.valueOf(i);
-                    String number = cur.getString(cur.getColumnIndexOrThrow("address"));
-                    String date = cur.getString(cur.getColumnIndexOrThrow("date"));
-                    String person = cur.getString(cur.getColumnIndexOrThrow("person"));
-                    Long epoch = Long.parseLong(date);
-                    Date fDate = new Date(epoch * 1000);
-                    date = fDate.toString();
-                    String body = cur.getString(cur.getColumnIndexOrThrow("body"));
-                    String fi = "#"+iterator+"\n"+"Number : "+number+"\n"+"Person : "+person+"\n"+"Date : "+fDate+"\n"+"Body : "+body+"\n";
-                    sms+=fi+"\n";
-                    //sms += "[" + number + ":" + date + "]" + body + "\n";
-                    cur.moveToNext();
-                }
-                sms += "\n";
+            cur = context.getContentResolver().query(SMSURI, null, null, null, null);
+            if (cur == null) {
+                return "Boite SMS inaccessible (permission READ_SMS ?).\n";
             }
-        } catch(NullPointerException npe) {
-            return "";
+            if (!cur.moveToFirst()) {
+                return "Aucun SMS dans la boite " + box + ".\n";
+            }
+            StringBuilder sms = new StringBuilder();
+            int idx = 0;
+            do {
+                String number = cur.getString(cur.getColumnIndexOrThrow("address"));
+                long date = cur.getLong(cur.getColumnIndexOrThrow("date"));
+                String person = cur.getString(cur.getColumnIndexOrThrow("person"));
+                String body = cur.getString(cur.getColumnIndexOrThrow("body"));
+                sms.append("#").append(idx).append("\n")
+                        .append("Number : ").append(number == null ? "inconnu" : number).append("\n")
+                        .append("Person : ").append(person == null ? "inconnu" : person).append("\n")
+                        .append("Date : ").append(new Date(date)).append("\n")
+                        .append("Body : ").append(body == null ? "" : body).append("\n\n");
+                idx++;
+            } while (cur.moveToNext() && idx < 200);
+            return sms.toString();
+        } catch (SecurityException se) {
+            return "Permission READ_SMS refusee.\n";
+        } catch (Exception e) {
+            return "Erreur lecture SMS : " + e.getMessage() + "\n";
+        } finally {
+            if (cur != null) {
+                try {
+                    cur.close();
+                } catch (Exception ignored) {
+                }
+            }
         }
-        return sms;
     }
-
 }

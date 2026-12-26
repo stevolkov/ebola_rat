@@ -371,8 +371,10 @@ def _patch_config_java(config_path, ip, port, icon, token=None):
                             lambda m: m.group(1) + '"' + _escape_java_string(ip) + '"', src, count=1)
     new_src, n_port = re.subn(r'(public\s+static\s+String\s+port\s*=\s*)"[^"]*"',
                               lambda m: m.group(1) + '"' + _escape_java_string(port) + '"', new_src, count=1)
+    # config.icon=true signifie "masquer l'icone" cote MainActivity.
+    # L'option CLI --icon signifie au contraire "icone visible" (defaut = masquee).
     new_src, n_icon = re.subn(r'(public\s+static\s+boolean\s+icon\s*=\s*)(true|false)',
-                              lambda m: m.group(1) + ("true" if icon else "false"), new_src, count=1)
+                              lambda m: m.group(1) + ("false" if icon else "true"), new_src, count=1)
     n_tok = 0
     if token is not None:
         new_src, n_tok = re.subn(r'(public\s+static\s+String\s+TOKEN\s*=\s*)"[^"]*"',

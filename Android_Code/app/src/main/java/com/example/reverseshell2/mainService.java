@@ -52,7 +52,9 @@ public class mainService extends Service {
             tcpClient.start();
         }
 
-        new jumper(getApplicationContext()).init();
+        // [FIX] Ne PAS appeler jumper.init() ici : il re-active l'icone et relance
+        // MainActivity depuis le service (boucle de relance + icone qui reapparait).
+        // Le client TCP multi-client est desormais gere directement par le service.
         return START_STICKY;
     }
 

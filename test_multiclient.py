@@ -309,6 +309,26 @@ def main():
         check("hello-ack recu par les clients",
               bool(a.wait_for("hello-ack")) and bool(b.wait_for("hello-ack")) and bool(c.wait_for("hello-ack")))
 
+        # --- 1b. Selection active par prefixe (IDs tronques affiches par 'sessions') ---
+        print("\n[1b] Selection active par prefixe d'identifiant")
+        check("use par prefixe unique de sessionId",
+              server.set_active_session(sess_a.session_id[:8]) and
+              server.active_session is sess_a,
+              f"active={getattr(server.active_session, 'session_id', None)}")
+        check("prefixe de clientId ambigu rejete",
+              not server.set_active_by_client("device-") and
+              server.active_session is sess_a)
+        check("use client par prefixe unique",
+              server.set_active_by_client("device-B") and
+              server.active_session is sess_b,
+              f"active={getattr(server.active_session, 'client_id', None)}")
+        check("use par sessionId complet",
+              server.set_active_session(sess_a.session_id) and
+              server.active_session is sess_a)
+        check("use par numero #1 (sessions)",
+              server.set_active_session("1") and server.active_session is sess_a)
+        check("sessionId inconnu rejete", not server.set_active_session("deadbeef"))
+
         # --- 2. Routage isole vers A ---
         print("\n[2] Commande vers le terminal A uniquement")
         server.set_active_session(sess_a.session_id)
@@ -398,6 +418,52 @@ def main():
         check("les pongs ne polluent pas l'historique/affichage",
               not any(act == "pong" for (_, act, _) in sess_a.history),
               f"history={list(sess_a.history)}")
+
+        # --- 7b. Envoi direct, label et diffusion sans changer de terminal actif ---
+        print("\n[7b] Envoi direct, labels et broadcast")
+        d = FakeClient(port, "device-D", "ModelD")
+        extra_clients.append(d)
+        d.start()
+        d_ok = wait_until(lambda: server.manager.get_by_client("device-D") is not None, 4.0)
+        sess_d = server.manager.get_by_client("device-D") if d_ok else None
+        check("session D creee pour les tests d'envoi direct", sess_d is not None)
+        if sess_d is not None:
+            server.set_active_session(sess_a.session_id)
+            a_before = a.count_action("cmd")
+            b_before = b.count_action("cmd")
+            c_before = c.count_action("cmd")
+            server.process_cli_command("@device-D deviceInfo")
+            got_d = d.wait_for("cmd", 1, 3.0)
+            time.sleep(0.2)
+            check("envoi direct @ref : seul le client cible recoit la commande",
+                  len(got_d) >= 1 and got_d[-1].strip() == "deviceInfo" and
+                  a.count_action("cmd") == a_before and
+                  b.count_action("cmd") == b_before and
+                  c.count_action("cmd") == c_before,
+                  f"D={got_d} A={a.count_action('cmd')} B={b.count_action('cmd')} C={c.count_action('cmd')}")
+            wait_until(lambda: any("reply-from-device-D" in h[2] for h in sess_d.history), 3.0)
+            check("reponse du client cible enregistree dans SON historique",
+                  any("reply-from-device-D" in h[2] for h in sess_d.history),
+                  f"historyD={list(sess_d.history)}")
+            check("l'envoi direct ne change pas le terminal actif",
+                  server.active_session is sess_a)
+            check("label sur un client", server.set_label("device-D", "phoneD"))
+            check("use via label",
+                  server.set_active_session("phoneD") and server.active_session is sess_d)
+            check("envoi direct via label sans changer l'actif",
+                  server.set_active_session(sess_a.session_id) and
+                  server.send_to_ref("phoneD", "getIP") and
+                  server.active_session is sess_a)
+            a_before = a.count_action("cmd")
+            d_before = d.count_action("cmd")
+            server.process_cli_command("all getIP")
+            got_all = wait_until(
+                lambda: a.count_action("cmd") > a_before and d.count_action("cmd") > d_before,
+                3.0)
+            check("broadcast 'all' atteint tous les clients actifs", got_all,
+                  f"A={a.count_action('cmd')} D={d.count_action('cmd')}")
+            check("broadcast ne change pas le terminal actif",
+                  server.active_session is sess_a)
 
         # --- 8. Doublon frais -> hello-nack ; session zombie -> remplacee ---
         print("\n[8] Doublon frais vs session zombie")

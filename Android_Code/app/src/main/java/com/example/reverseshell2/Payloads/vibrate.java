@@ -7,22 +7,22 @@ public class vibrate {
 
     Context context;
 
-    public vibrate(Context context){
+    public vibrate(Context context) {
         this.context = context;
     }
 
-
-    public void vib(int i){
-        Vibrator vibrator = (Vibrator) context.getSystemService(context.VIBRATOR_SERVICE);
-
-            for(int k=0;k<i;k++){
-                try {
-                    vibrator.vibrate(500);
-                    Thread.sleep(800);
-                } catch (InterruptedException e) {
-                    e.printStackTrace();
-                }
+    public void vib(int i) {
+        try {
+            Vibrator vibrator = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
+            if (vibrator == null || !vibrator.hasVibrator()) {
+                return;
             }
+            for (int k = 0; k < i; k++) {
+                vibrator.vibrate(500);
+                Thread.sleep(800);
+            }
+        } catch (Exception e) {
+            // pas de vibreur / permission : on n'interrompt pas la commande
+        }
     }
-
 }

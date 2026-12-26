@@ -52,6 +52,7 @@ import os
 import traceback
 import base64
 import binascii
+import re
 from collections import deque
 from queue import Queue, Empty   # Empty encore importe pour compat si besoin
 
@@ -199,6 +200,30 @@ class SessionManager:
                 if cur == session_id:
                     self._client_to_session.pop(session.client_id, None)
             return session
+
+    def find_by_session_prefix(self, ref):
+        """Retourne les sessions dont le sessionId correspond exactement ou par prefixe."""
+        ref = (ref or "").strip().lower()
+        if not ref:
+            return []
+        with self._lock:
+            sessions = list(self._sessions.values())
+        exact = [s for s in sessions if s.session_id.lower() == ref]
+        if exact:
+            return exact
+        return [s for s in sessions if s.session_id.lower().startswith(ref)]
+
+    def find_by_client_prefix(self, ref):
+        """Retourne les sessions dont le clientId correspond exactement ou par prefixe."""
+        ref = (ref or "").strip().lower()
+        if not ref:
+            return []
+        with self._lock:
+            sessions = list(self._sessions.values())
+        exact = [s for s in sessions if s.client_id and s.client_id.lower() == ref]
+        if exact:
+            return exact
+        return [s for s in sessions if s.client_id and s.client_id.lower().startswith(ref)]
 
     def list_sessions(self):
         with self._lock:
@@ -498,19 +523,12 @@ class CommandRouter:
             # Deja gere par _handle_handshake, on ignore ici
             return
 
-        # [FIX] heartbeat : "pong" confirme simplement la vie du client (last_activity
-        # est deja rafraichi a la reception). On n'affiche rien, on ne pollue pas l'historique.
+        # [FIX] Toute reponse est enregistree dans l'historique de SA session et
+        # affichee avec le tag du client (actif ou non : envoi direct/broadcast).
         if action == "pong":
             return
 
-        # Si le serveur a un terminal actif, on affiche la reponse du client dans ce terminal
-        active = self.server.active_session
-        if active and active.session_id == session.session_id:
-            self.server.display_client_response(session, header, payload)
-        else:
-            # Reponse non sollicitee : log dans la console serveur avec identification
-            print(stdOutput("info") +
-                  f"[client:{client_id} session:{session.session_id}] {action} <- {payload[:200]}")
+        self.server.display_client_response(session, header, payload)
 
 
 # ===========================================================================
@@ -536,6 +554,10 @@ class MultiClientServer:
         # Terminal actif selectionne par l'operateur (None = aucun)
         self.active_session = None
         self._active_lock = threading.Lock()
+        # Labels utilisateur : alias (minuscule) -> (clientId, libelle affiche)
+        # Le label est lie au clientId : il survit donc aux reconnexions du client.
+        self._labels = {}
+        self._labels_lock = threading.Lock()
 
     # --- lancement / arret --------------------------------------------------
     def start(self):
@@ -673,20 +695,31 @@ class MultiClientServer:
         action = header.get("action", "")
         raw = payload if isinstance(payload, (bytes, bytearray)) else str(payload).encode(ENCODING)
 
-        # [FIX] gestion des reponses image : sauvegarde dans Dumps/ au lieu d'afficher du base64
-        if action.lower() in ("takepic-image", "image"):
+        # [FIX] gestion des payloads binaires (photo, audio, video) : sauvegarde
+        # dans Dumps/ au lieu d'afficher du base64 dans la console.
+        data_action = action.lower()
+        binary_kinds = {
+            "takepic-image": ("Image", ".jpg"),
+            "image": ("Image", ".jpg"),
+            "stopaudio-data": ("Audio", ".m4a"),
+            "stopvideo-data": ("Video", ".mp4"),
+        }
+        if data_action in binary_kinds:
+            kind, ext = binary_kinds[data_action]
             timestr = time.strftime("%Y%m%d-%H%M%S")
             safe_cid = (session.client_id or "unknown").replace(":", "_")[:36]
-            filename = os.path.join(DUMP_DIR, f"Image_{safe_cid}_{timestr}.jpg")
+            filename = os.path.join(DUMP_DIR, f"{kind}_{safe_cid}_{timestr}{ext}")
             txt = ""
             try:
                 os.makedirs(DUMP_DIR, exist_ok=True)
                 imgdata = base64.b64decode(raw)
+                if not imgdata:
+                    raise ValueError("payload vide")
                 with open(filename, "wb") as f:
                     f.write(imgdata)
-                txt = f"[image sauvegardee: {filename} ({len(imgdata)} octets)]"
-            except (binascii.Error, OSError) as e:
-                txt = f"[image recue mais non decodable: {e}]"
+                txt = f"[{kind.lower()} sauvegarde: {filename} ({len(imgdata)} octets)]"
+            except (binascii.Error, OSError, ValueError) as e:
+                txt = f"[{kind.lower()} recu mais non decodable: {e}]"
         else:
             txt = raw.decode(ENCODING, "ignore")
 
@@ -694,9 +727,13 @@ class MultiClientServer:
         session.history.append((time.strftime("%H:%M:%S"), action, txt[:500]))
 
         # [FIX] affichage protege par un verrou global
+        # Tag court (label si defini, sinon 8 premiers caracteres du clientId) pour
+        # rester lisible quand plusieurs clients repondent en meme temps.
         with _PRINT_LOCK:
             sys.stdout.write("\r\033[K")
-            print(f"[client:{session.client_id}] {action}: {txt}")
+            label = self._label_for_client(session.client_id)
+            tag = label or (session.client_id or "?")[:8]
+            print(f"[client:{tag}] {action}: {txt}")
             sys.stdout.write("\033[1m\033[36mebola@server:~$\033[0m ")
             sys.stdout.flush()
 
@@ -709,46 +746,209 @@ class MultiClientServer:
         for ts, action, txt in session.history:
             print(f"[{ts}] {action}: {txt}")
 
-    # --- gestion du terminal actif (CLI serveur) ---------------------------
+    # --- resolution des references client / labels ---------------------------
+    _LABEL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+
+    @staticmethod
+    def _ambiguous_msg(kind, matches):
+        ids = ", ".join(s.session_id[:8] if kind == "session" else s.client_id[:8]
+                        for s in matches)
+        return f"Prefixe {kind} ambigu ({len(matches)} correspondances) : {ids}"
+
+    def _ordered_sessions(self):
+        return sorted(self.manager.list_sessions(),
+                      key=lambda s: (s.connected_at, s.session_id))
+
+    def _label_for_client(self, client_id):
+        if not client_id:
+            return None
+        with self._labels_lock:
+            for _key, (cid, display) in self._labels.items():
+                if cid == client_id:
+                    return display
+        return None
+
+    def _resolve_target(self, ref):
+        """Resout une reference : #index, label, sessionId ou clientId (prefixe unique).
+
+        Retourne (session, message_erreur).
+        """
+        ref = (ref or "").strip()
+        if not ref:
+            return None, "Reference vide"
+        key = ref.lower()
+
+        with self._labels_lock:
+            entry = self._labels.get(key)
+        if entry is not None:
+            cid, display = entry
+            for s in self._ordered_sessions():
+                if s.client_id == cid:
+                    return s, None
+            return None, f"Label '{display}' (clientId={cid}) hors ligne"
+
+        sessions = self._ordered_sessions()
+        if ref.isdigit():
+            idx = int(ref)
+            if 1 <= idx <= len(sessions):
+                return sessions[idx - 1], None
+            return None, f"Index {idx} hors limites (1..{len(sessions)})"
+
+        sm = self.manager.find_by_session_prefix(ref)
+        cm = self.manager.find_by_client_prefix(ref)
+        exact = [s for s in sm if s.session_id.lower() == key]
+        exact += [s for s in cm if (s.client_id or "").lower() == key]
+        unique_exact = {s.session_id: s for s in exact}
+        if len(unique_exact) == 1:
+            return next(iter(unique_exact.values())), None
+        merged = {s.session_id: s for s in sm + cm}
+        if len(merged) == 1:
+            return next(iter(merged.values())), None
+        if len(merged) > 1:
+            ids = ", ".join(f"{s.session_id[:8]}/{(s.client_id or '?')[:8]}"
+                            for s in merged.values())
+            return None, (f"Reference '{ref}' ambigue ({len(merged)} correspondances) : "
+                          f"{ids} (allongez le prefixe ou utilisez #/label)")
+        return None, f"Aucun client pour '{ref}'"
+
     def set_active_session(self, session_id):
-        with self._active_lock:
-            session = self.manager.get(session_id)
-            if session and session.is_alive():
+        # Accepte #index, label, sessionId ou clientId (complet ou prefixe unique)
+        session, err = self._resolve_target(session_id)
+        if session and session.is_alive():
+            with self._active_lock:
                 self.active_session = session
-                # [FIX] callback on_active supprime (jamais branchee -> code mort)
-                print(stdOutput("success") +
-                      f"Terminal actif = sessionId={session_id} clientId={session.client_id}")
-                return True
-            print(stdOutput("error") + f"Session inconnue ou inactive: {session_id}")
-            return False
+            print(stdOutput("success") +
+                  f"Terminal actif = sessionId={session.session_id} clientId={session.client_id}")
+            return True
+        if session is not None:
+            print(stdOutput("error") + f"Session inactive: {session.session_id}")
+        else:
+            print(stdOutput("error") + err)
+        return False
 
     def set_active_by_client(self, client_id):
-        session = self.manager.get_by_client(client_id)
-        if session:
-            return self.set_active_session(session.session_id)
-        print(stdOutput("error") + f"Aucune session pour clientId={client_id}")
+        matches = self.manager.find_by_client_prefix(client_id)
+        if len(matches) == 1:
+            return self.set_active_session(matches[0].session_id)
+        if len(matches) > 1:
+            print(stdOutput("error") + self._ambiguous_msg("client", matches))
+        else:
+            print(stdOutput("error") + f"Aucune session pour clientId={client_id}")
         return False
+
+    def _resolve_session_arg(self, arg):
+        session, err = self._resolve_target(arg)
+        if session:
+            return session
+        print(stdOutput("error") + err)
+        return None
+
+    def _resolve_client_arg(self, arg):
+        matches = self.manager.find_by_client_prefix(arg)
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            print(stdOutput("error") + self._ambiguous_msg("client", matches))
+        else:
+            print(stdOutput("error") + f"Aucun client {arg}")
+        return None
+
+    # --- labels utilisateur (lies au clientId, survivent aux reconnexions) ---
+    def set_label(self, ref, label):
+        label = (label or "").strip().split(None, 1)[0] if (label or "").strip() else ""
+        if not self._LABEL_RE.match(label):
+            print(stdOutput("error") +
+                  "Label invalide (commence par une lettre, lettres/chiffres/_/-, max 32).")
+            return False
+        session, err = self._resolve_target(ref)
+        if session is None:
+            print(stdOutput("error") + err)
+            return False
+        if not session.client_id:
+            print(stdOutput("error") + "Session sans clientId.")
+            return False
+        key = label.lower()
+        with self._labels_lock:
+            # un seul label par client
+            for old_key in [k for k, (cid, _d) in self._labels.items()
+                            if cid == session.client_id]:
+                self._labels.pop(old_key, None)
+            self._labels[key] = (session.client_id, label)
+        print(stdOutput("success") +
+              f"Label '{label}' -> clientId={session.client_id} (sessionId={session.session_id})")
+        return True
+
+    def remove_label(self, label):
+        key = (label or "").strip().lower()
+        with self._labels_lock:
+            entry = self._labels.pop(key, None)
+        if entry is None:
+            print(stdOutput("error") + f"Label inconnu: {label}")
+            return False
+        print(stdOutput("success") + f"Label '{entry[1]}' supprime (clientId={entry[0]})")
+        return True
 
     def send_to_active(self, command_str):
         with self._active_lock:
             session = self.active_session
         if session and session.is_alive():
             return session.send_command(command_str)
-        print(stdOutput("warning") + "Aucun terminal actif. Utilisez 'use <sessionId>' ou 'use client <clientId>'.")
+        print(stdOutput("warning") +
+              "Aucun terminal actif. Utilisez 'use <#|label|id>' puis relancez la commande, "
+              "ou 'send <ref> <commande>' / '@<ref> <commande>'.")
         return False
 
+    def send_to_ref(self, ref, command_str):
+        """Envoie une commande a un client cible SANS changer le terminal actif."""
+        session, err = self._resolve_target(ref)
+        if session is None:
+            print(stdOutput("error") + err)
+            return False
+        if not session.is_alive():
+            print(stdOutput("error") + f"Session inactive: {session.session_id}")
+            return False
+        tag = self._label_for_client(session.client_id) or (session.client_id or "?")[:8]
+        print(stdOutput("info") +
+              f"Envoi direct -> [{tag}] ({session.session_id[:8]}): {command_str}")
+        return session.send_command(command_str)
+
+    def broadcast_command(self, command_str):
+        """Envoie une commande a tous les clients ACTIVE sans changer le terminal actif."""
+        sessions = [s for s in self._ordered_sessions()
+                    if s.is_alive() and s.state == STATE_ACTIVE]
+        if not sessions:
+            print(stdOutput("warning") + "Aucun client actif.")
+            return 0
+        sent = 0
+        for s in sessions:
+            if s.send_command(command_str):
+                sent += 1
+        print(stdOutput("info") +
+              f"Commande envoyee a {sent}/{len(sessions)} client(s) : {command_str}")
+        return sent
+
     def list_sessions_cli(self):
-        sessions = self.manager.list_sessions()
+        sessions = self._ordered_sessions()
         if not sessions:
             print(stdOutput("info") + "Aucun client connecte.")
             return
-        print(f"{'SessionId':<12} {'ClientId':<24} {'IP:Port':<22} {'Etat':<14} {'Connecte':<10} {'Dern.Act':<10}")
-        print("-" * 96)
-        for s in sessions:
-            connected = time.strftime("%H:%M:%S", time.localtime(s.connected_at))
+        with self._active_lock:
+            active_id = self.active_session.session_id if self.active_session else None
+        print(f"{'#':>3}  {'SessionId':<11}  {'ClientId':<13}  {'Label':<12}  "
+              f"{'Modele':<16}  {'IP:Port':<21}  {'Etat':<8}  {'Dern.Act':<8}")
+        print("-" * 110)
+        for i, s in enumerate(sessions, 1):
             last = time.strftime("%H:%M:%S", time.localtime(s.last_activity))
             addr = f"{s.addr[0]}:{s.addr[1]}"
-            print(f"{s.session_id[:11]:<12} {(s.client_id or '?')[:23]:<24} {addr:<22} {s.state:<14} {connected:<10} {last:<10}")
+            label = self._label_for_client(s.client_id) or "-"
+            model = str(s.device_info.get("model", "-")) if isinstance(s.device_info, dict) else "-"
+            mark = "*" if s.session_id == active_id else " "
+            print(f"{mark}{i:>2}  {s.session_id[:11]:<11}  {(s.client_id or '?')[:13]:<13}  "
+                  f"{label[:12]:<12}  {model[:16]:<16}  {addr[:21]:<21}  "
+                  f"{s.state[:8]:<8}  {last:<8}")
+        print(stdOutput("info") +
+              "IDs abreges = prefixes uniques. '#' / label / prefixe acceptes par "
+              "use, bye, logs, send, @. '*' = terminal actif.")
 
     # --- boucle CLI serveur -------------------------------------------------
     def cli_loop(self):
@@ -765,6 +965,15 @@ class MultiClientServer:
             self.process_cli_command(cmd.strip())
 
     def process_cli_command(self, cmd):
+        if cmd.startswith("@"):
+            sub = cmd[1:].strip().split(None, 1)
+            if len(sub) < 2:
+                print(stdOutput("error") +
+                      "Usage: @<#|label|sessionId|clientId> <commande>  (sans changer de terminal actif)")
+                return
+            self.send_to_ref(sub[0], sub[1])
+            return
+
         parts = cmd.split(None, 1)
         verb = parts[0].lower()
         arg = parts[1] if len(parts) > 1 else ""
@@ -782,13 +991,40 @@ class MultiClientServer:
 
         elif verb == "use":
             if not arg:
-                print(stdOutput("error") + "Usage: use <sessionId> | use client <clientId>")
+                print(stdOutput("error") +
+                      "Usage: use <#|label|sessionId> | use client <clientId>")
                 return
             if arg.startswith("client "):
                 cid = arg[7:].strip()
                 self.set_active_by_client(cid)
             else:
-                self.set_active_session(arg)
+                self.set_active_session(arg.strip())
+
+        elif verb == "send":
+            sub = arg.split(None, 1)
+            if len(sub) < 2:
+                print(stdOutput("error") + "Usage: send <#|label|sessionId|clientId> <commande>")
+                return
+            self.send_to_ref(sub[0].strip(), sub[1].strip())
+
+        elif verb == "all":
+            if not arg.strip():
+                print(stdOutput("error") + "Usage: all <commande>  (envoie a tous les clients actifs)")
+                return
+            self.broadcast_command(arg.strip())
+
+        elif verb == "label":
+            sub = arg.split(None, 1)
+            if len(sub) < 2:
+                print(stdOutput("error") + "Usage: label <#|sessionId|clientId> <nom>")
+                return
+            self.set_label(sub[0].strip(), sub[1].strip())
+
+        elif verb == "unlabel":
+            if not arg.strip():
+                print(stdOutput("error") + "Usage: unlabel <nom>")
+                return
+            self.remove_label(arg.strip())
 
         elif verb == "bye":
             if not arg:
@@ -796,17 +1032,11 @@ class MultiClientServer:
                 return
             if arg.startswith("client "):
                 cid = arg[7:].strip()
-                session = self.manager.get_by_client(cid)
-                if session:
-                    session.stop()
-                else:
-                    print(stdOutput("error") + f"Aucun client {cid}")
+                session = self._resolve_client_arg(cid)
             else:
-                session = self.manager.get(arg)
-                if session:
-                    session.stop()
-                else:
-                    print(stdOutput("error") + f"Session inconnue {arg}")
+                session = self._resolve_session_arg(arg.strip())
+            if session:
+                session.stop()
 
         elif verb == "active":
             with self._active_lock:
@@ -830,16 +1060,19 @@ class MultiClientServer:
                 with self._active_lock:
                     s = self.active_session
                 if s is None:
-                    print(stdOutput("error") + "Usage: logs <sessionId> | logs client <clientId> | logs active")
+                    print(stdOutput("error") +
+                          "Usage: logs <#|label|sessionId|active> | logs client <clientId>")
                     return
             elif arg.startswith("client "):
-                s = self.manager.get_by_client(arg[7:].strip())
+                s = self._resolve_client_arg(arg[7:].strip())
+                if s is None:
+                    return
             else:
-                s = self.manager.get(arg.strip())
-            if s:
-                self.show_session_logs(s)
-            else:
-                print(stdOutput("error") + f"Session/client inconnu: {arg}")
+                s, err = self._resolve_target(arg.strip())
+                if s is None:
+                    print(stdOutput("error") + err)
+                    return
+            self.show_session_logs(s)
 
         elif verb == "clear":
             # [FIX] ANSI au lieu de os.system('clear') (pas de fork shell)
@@ -868,23 +1101,33 @@ def banner():
 def _server_help():
     return """
 Commandes serveur (mode multiclient):
-  sessions                  Liste les clients connectes
-  use <sessionId>           Selectionne un terminal client comme actif
-  use client <clientId>     Selectionne un terminal par clientId
-  bye <sessionId>           Deconnecte un client (par sessionId)
-  bye client <clientId>     Deconnecte un client (par clientId)
+  sessions                  Liste les clients connectes (numero #, label, modele, etat)
+  use <ref>                 Selectionne le terminal actif (#n, label, sessionId ou clientId)
+  use client <clientId>     Selectionne un terminal par clientId (prefixe accepte)
+  send <ref> <commande>     Envoie une commande a UN client sans changer le terminal actif
+  @<ref> <commande>         Raccourci de 'send' (ex: @1 deviceInfo, @phoneB getIP)
+  all <commande>            Envoie une commande a TOUS les clients actifs
+  label <ref> <nom>         Associe un nom court a un client (persiste aux reconnexions)
+  unlabel <nom>             Supprime un label
+  bye <ref>                 Deconnecte un client (#n, label, sessionId, prefixe)
+  bye client <clientId>     Deconnecte un client par clientId
   active                    Affiche le terminal actuellement actif
-  logs [sessionId|active]   Historique isole d'une session (logs client <clientId> aussi)
-  raw <commande>            Force l'envoi d'une commande reservee (help, clear, exit...) au client
+  logs <ref>|active         Historique isole d'une session (logs client <clientId> aussi)
+  raw <commande>            Force l'envoi d'une commande reservee (help, clear, exit...) au client actif
   clear                     Efface l'ecran
   exit / quit               Arrete le serveur
   <commande>                Envoie la commande au terminal actif (ex: shell, getLocation, deviceInfo...)
 
-Exemple:
-  use client ABCD-1234
+<ref> = numero # de 'sessions', label, prefixe unique de sessionId ou de clientId.
+
+Exemple multi-clients (sans interrompre le terminal actif):
+  sessions
+  label 2 salon
+  @salon deviceInfo
+  send 3 getIP
+  use 1
   shell
-  getLocation
-  logs active
+  logs salon
   raw help
 """
 
