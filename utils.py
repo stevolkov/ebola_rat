@@ -551,8 +551,9 @@ def build(ip, port, output, ngrok=False, ng=None, icon=None, token=None):
     if not ok:
         return False
     if ngrok:
-        clear()
-        get_shell("0.0.0.0", 8000) if not ng else get_shell("0.0.0.0", ng)
+        # Les tunnels ngrok sont geres par ebolarat.py (serveur multi-client),
+        # plus par l'ancien get_shell mono-client.
+        pass
     print(" ")
     return True
 
