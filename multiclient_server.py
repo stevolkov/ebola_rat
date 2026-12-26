@@ -534,6 +534,26 @@ class CommandRouter:
 # ===========================================================================
 # MultiClientServer : serveur principal
 # ===========================================================================
+def _stdin_is_console():
+    """[FIX] Vrai seulement si stdin est un terminal interactif.
+    Sur Windows, sys.stdin.isatty() renvoie True pour NUL (stdin=DEVNULL) ;
+    GetConsoleMode permet de distinguer un vrai terminal d'un flux NUL."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
+            handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+            mode = ctypes.c_uint()
+            return bool(ctypes.windll.kernel32.GetConsoleMode(
+                ctypes.c_void_p(handle), ctypes.byref(mode)))
+        except Exception:
+            return False
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except Exception:
+        return False
+
+
 class MultiClientServer:
     def __init__(self, host=DEFAULT_HOST, port=DEFAULT_PORT, auth_token=None):
         self.host = host
@@ -587,6 +607,12 @@ class MultiClientServer:
                   "Definissez EBOLARAT_TOKEN pour activer l'auth.")
         else:
             print(stdOutput("info") + "Auth token active (hello doit contenir 'token').")
+        if self.host in ("0.0.0.0", "::", ""):
+            print(stdOutput("info") +
+                  f"Ecoute sur toutes les interfaces (port TCP {self.port}). "
+                  f"Depuis Internet/VPS : ouvrez le port {self.port} dans le pare-feu "
+                  f"du serveur et du fournisseur cloud, puis compilez l'APK avec "
+                  f"-i <IP_PUBLIQUE_DU_VPS> -p {self.port}.")
         print(stdOutput("info") + "Tapez 'help' pour la liste des commandes serveur.\n")
 
     def stop(self):
@@ -956,13 +982,31 @@ class MultiClientServer:
             try:
                 cmd = input("\033[1m\033[36mebola@server:~$\033[0m ")
             except EOFError:
+                # [FIX] stdin ferme (nohup/systemd/VPS sans terminal, stdin=NUL) :
+                # ne pas quitter, garder le serveur actif pour les clients.
+                if _stdin_is_console():
+                    break
+                print(stdOutput("info") +
+                      "Entree standard fermee : serveur maintenu actif "
+                      "(arret par Ctrl+C / kill).", flush=True)
+                while not self._stop.is_set():
+                    self._stop.wait(3600)
                 break
             except KeyboardInterrupt:
                 print()
                 continue
             if not cmd.strip():
                 continue
-            self.process_cli_command(cmd.strip())
+            try:
+                self.process_cli_command(cmd.strip())
+            except SystemExit:
+                raise
+            except KeyboardInterrupt:
+                print()
+            except Exception as e:
+                # [FIX] une erreur interne de commande CLI ne doit jamais tuer le serveur
+                print(stdOutput("error") + f"Erreur interne commande serveur: {e}")
+                traceback.print_exc()
 
     def process_cli_command(self, cmd):
         if cmd.startswith("@"):
@@ -1144,9 +1188,16 @@ if __name__ == "__main__":
                    help="Shared secret attendu dans hello (defaut: env EBOLARAT_TOKEN)")
     args = p.parse_args()
     srv = MultiClientServer(host=args.host, port=args.port, auth_token=args.token)
-    srv.start()
+    try:
+        srv.start()
+    except OSError as e:
+        print(stdOutput("error") +
+              f"Impossible d'ecouter sur {args.host}:{args.port}: {e} "
+              "(sur un VPS derriere NAT, utilisez --host 0.0.0.0)")
+        raise SystemExit(1)
     try:
         srv.cli_loop()
     except KeyboardInterrupt:
         print()
+    finally:
         srv.stop()

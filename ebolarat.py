@@ -3,6 +3,7 @@
 
 from utils import *
 import argparse
+import errno
 import sys
 import platform
 import socket
@@ -13,7 +14,7 @@ except ImportError:
     ngrok = None
     conf = None
 
-from multiclient_server import MultiClientServer, DEFAULT_PORT
+from multiclient_server import MultiClientServer, DEFAULT_HOST, DEFAULT_PORT
 
 clearDirec()
 
@@ -30,8 +31,10 @@ parser.add_argument('--build', help='For Building the apk', action='store_true')
 parser.add_argument('--shell', help='For getting the Interpreter (multi-client by default)', action='store_true')
 parser.add_argument('--legacy', help='Use legacy mono-client shell (get_shell)', action='store_true')
 parser.add_argument('--ngrok', help='For using ngrok', action='store_true')
-parser.add_argument('-i', '--ip', metavar="<IP>", type=str, help='Enter the IP')
-parser.add_argument('-p', '--port', metavar="<Port>", type=str, help='Enter the Port')
+parser.add_argument('-i', '--ip', metavar="<IP>", type=str,
+                    help='Build: IP/host du serveur. Shell: adresse locale d\'ecoute (defaut 0.0.0.0)')
+parser.add_argument('-p', '--port', metavar="<Port>", type=str,
+                    help='Port (build: requis ; shell: defaut 8888)')
 parser.add_argument('-o', '--output', metavar="<Apk Name>", type=str, help='Enter the apk Name')
 parser.add_argument('-icon', '--icon', help='Visible Icon', action='store_true')
 parser.add_argument('--token', metavar="<TOKEN>", type=str,
@@ -67,18 +70,44 @@ if args.build:
             print(stdOutput("error") + "\033[1mArguments Missing")
 
 if args.shell:
-    if args.ip and args.port:
-        if args.legacy:
+    if args.legacy:
+        if args.ip and args.port:
             print(stdOutput("warning") + "\033[1mMode legacy mono-client active\033[0m")
             get_shell(args.ip, args.port)
         else:
-            server = MultiClientServer(host=args.ip, port=int(args.port),
-                                       auth_token=args.token)
-            try:
-                server.start()
-                server.cli_loop()
-            except KeyboardInterrupt:
-                print("\n" + stdOutput("info") + "Arret demande par l'utilisateur")
-                server.stop()
+            print(stdOutput("error") + "\033[1mArguments Missing\033[0m")
     else:
-        print(stdOutput("error") + "\033[1mArguments Missing\033[0m")
+        # [FIX] en mode multi-client, -i est l'adresse locale d'ecoute : par defaut
+        # 0.0.0.0 (toutes interfaces, necessaire sur un VPS derriere NAT) et port 8888.
+        host = args.ip if args.ip else DEFAULT_HOST
+        try:
+            port = int(args.port) if args.port else int(DEFAULT_PORT)
+            if port < 1 or port > 65535:
+                raise ValueError("port hors plage 1..65535")
+        except ValueError as e:
+            print(stdOutput("error") + f"\033[1mPort invalide: {args.port} ({e})\033[0m")
+            sys.exit(1)
+        server = MultiClientServer(host=host, port=port, auth_token=args.token)
+        try:
+            server.start()
+        except OSError as e:
+            print(stdOutput("error") + f"\033[1mImpossible d'ecouter sur {host}:{port}: {e}\033[0m")
+            code = getattr(e, "errno", None)
+            if code in (errno.EADDRNOTAVAIL, 10049):
+                print(stdOutput("info") +
+                      "Cette IP n'appartient pas a une interface locale (frequent sur un VPS "
+                      "derriere NAT). Ecoutez toutes les interfaces avec -i 0.0.0.0 "
+                      "(ou omettez -i).")
+            elif code in (errno.EADDRINUSE, 10048):
+                print(stdOutput("info") +
+                      "Port deja utilise : un autre serveur tourne peut-etre encore sur ce port.")
+            elif code in (errno.EACCES, 10013):
+                print(stdOutput("info") +
+                      "Acces refuse : port reserve (<1024) ou bloque par une politique locale.")
+            sys.exit(1)
+        try:
+            server.cli_loop()
+        except KeyboardInterrupt:
+            print("\n" + stdOutput("info") + "Arret demande par l'utilisateur")
+        finally:
+            server.stop()

@@ -1,37 +1,39 @@
 package com.example.reverseshell2;
 
-import android.app.ActivityManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Build;
 import android.util.Log;
 
+import androidx.core.content.ContextCompat;
+
+/**
+ * Redemarre mainService apres un evenement systeme (boot, ecran, watchdog,
+ * mise a jour) sans afficher d'interface.
+ */
 public class broadcastReciever extends BroadcastReceiver {
 
     static String TAG = "broadcastRecieverClass";
+    public static final String ACTION_WATCHDOG = "com.example.reverseshell2.WATCHDOG";
+
     @Override
     public void onReceive(Context context, Intent intent) {
-        Log.i(TAG, "Received...");
+        String action = intent == null ? ACTION_WATCHDOG : String.valueOf(intent.getAction());
+        Log.i(TAG, "Received " + action);
 
-        if(isMyServiceRunning(context)) {
-            Log.v(TAG, "Yeah, it's running, no need to restart service");
-        }
-
-        else {
-            Log.v(TAG, "Not running, restarting service");
-            Intent intent1 = new Intent(context, mainService.class);
-            context.startService(intent1);
-        }
-
-    }
-
-    private boolean isMyServiceRunning(Context context) {
-        ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
-        for (ActivityManager.RunningServiceInfo service : manager.getRunningServices(Integer.MAX_VALUE)) {
-            if (mainService.class.getName().equals(service.service.getClassName())) {
-                return true;
+        // [FIX] evite d'interrompre le traitement du broadcast : on lance le
+        // service directement, mainService.ensureClient() s'occupe du reste.
+        try {
+            Intent svc = new Intent(context, mainService.class);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ContextCompat.startForegroundService(context, svc);
+            } else {
+                context.startService(svc);
             }
+            mainService.scheduleWatchdog(context);
+        } catch (Throwable t) {
+            Log.e(TAG, "Redemarrage mainService impossible", t);
         }
-        return false;
     }
 }
