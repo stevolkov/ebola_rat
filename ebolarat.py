@@ -87,16 +87,19 @@ def _ngrok_failure_message(exc):
     detail = str(exc)
     low = detail.lower()
     lines = [f"\033[1mTunnel ngrok impossible: {detail}\033[0m"]
-    if any(k in low for k in ("4018", "authtoken", "authentication", "unauthorized", "account")):
+    auth_issue = any(k in low for k in ("4018", "authtoken", "authentication",
+                                         "unauthorized", "account"))
+    if auth_issue:
         lines.append("Configurez votre authtoken ngrok : compte gratuit sur "
                      "https://dashboard.ngrok.com/get-started/your-authtoken puis "
                      "'ngrok config add-authtoken <TOKEN>' ou variable d'environnement "
                      "NGROK_AUTHTOKEN.")
-    if any(k in low for k in ("ngrok", "install", "download", "path", "winerror",
-                              "permission", "virus", "quarantine")):
+    if not auth_issue and any(k in low for k in ("ngrok", "install", "download", "path",
+                                                 "winerror", "permission", "virus",
+                                                 "quarantine")):
         lines.append("Verifiez que l'agent ngrok est installe et non bloque par "
                      "l'antivirus (Defender classe parfois ngrok.exe en PUA) : "
-                     "https://ngrok.com/download, puis 'ngrok config add-authtoken <TOKEN>'.")
+                     "https://ngrok.com/download.")
     lines.append("Alternative sans ngrok : ouvrir/forwarder un port TCP vers le serveur.")
     return "\n".join(stdOutput("error") + line for line in lines)
 
