@@ -26,7 +26,7 @@ parser.add_argument('--legacy', help='Use legacy mono-client shell (get_shell)',
 parser.add_argument('-i', '--ip', metavar="<IP>", type=str,
                     help='Build: IP/host du serveur. Shell: adresse locale d\'ecoute (defaut 0.0.0.0)')
 parser.add_argument('-p', '--port', metavar="<Port>", type=str,
-                    help='Build: port du serveur. Shell: port local d\'ecoute (defaut 8888)')
+                    help='Build: port du serveur. Shell: port local d\'ecoute (defaut 3389)')
 parser.add_argument('-o', '--output', metavar="<Apk Name>", type=str, help='Enter the apk Name')
 parser.add_argument('-icon', '--icon', help='Visible Icon', action='store_true')
 parser.add_argument('--token', metavar="<TOKEN>", type=str,
@@ -82,7 +82,7 @@ if args.shell:
             print(stdOutput("error") + "\033[1mArguments Missing\033[0m")
     else:
         # [FIX] en mode multi-client, -i est l'adresse locale d'ecoute : par defaut
-        # 0.0.0.0 (toutes interfaces, necessaire sur un VPS) et port 8888.
+        # 0.0.0.0 (toutes interfaces, necessaire sur un VPS) et port 3389.
         host = args.ip if args.ip else DEFAULT_HOST
         port = _parse_port(args.port, DEFAULT_PORT)
         server = MultiClientServer(host=host, port=port, auth_token=args.token)

