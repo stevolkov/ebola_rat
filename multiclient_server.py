@@ -52,6 +52,7 @@ import os
 import traceback
 import base64
 import binascii
+import itertools
 import re
 from collections import deque
 from queue import Queue, Empty   # Empty encore importe pour compat si besoin
@@ -99,6 +100,10 @@ RECONNECT_GRACE = float(os.environ.get("EBOLARAT_RECONNECT_GRACE", "30"))
 # [FIX] Verrou d'affichage : evite que les threads lecteurs ecrivent en meme temps
 #       que le prompt CLI (lignes melangees).
 _PRINT_LOCK = threading.Lock()
+
+# [FIX] Ordre deterministe des sessions (#1, #2...) : time.time() peut renvoyer
+# le meme timestamp pour plusieurs sessions creees dans le meme tick.
+_SESSION_SEQ = itertools.count(1)
 
 DUMP_DIR = "Dumps"
 
@@ -253,6 +258,8 @@ class ClientSession:
         self.device_info = {}
         self.state = STATE_CONNECTING
         self.connected_at = time.time()
+        # [FIX] numero d'ordre stable (ordre d'acceptation) pour `sessions`/`#n`
+        self.seq = next(_SESSION_SEQ)
         self.last_activity = time.time()
         # [FIX] historique isole par session (exigence : ses propres logs)
         self.history = deque(maxlen=200)
@@ -727,6 +734,7 @@ class MultiClientServer:
         binary_kinds = {
             "takepic-image": ("Image", ".jpg"),
             "image": ("Image", ".jpg"),
+            "screenshot-image": ("Screenshot", ".png"),
             "stopaudio-data": ("Audio", ".m4a"),
             "stopvideo-data": ("Video", ".mp4"),
         }
@@ -783,7 +791,7 @@ class MultiClientServer:
 
     def _ordered_sessions(self):
         return sorted(self.manager.list_sessions(),
-                      key=lambda s: (s.connected_at, s.session_id))
+                      key=lambda s: (s.seq, s.connected_at, s.session_id))
 
     def _label_for_client(self, client_id):
         if not client_id:

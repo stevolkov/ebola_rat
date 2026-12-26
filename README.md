@@ -85,6 +85,7 @@ Commands which can run on the interpreter
     deviceInfo                 --> returns basic info of the device
     camList                    --> returns cameraID  
     takepic [cameraID]         --> Takes picture from camera
+    screenshot                 --> Captures the device screen (root: silent; non-root: MediaProjection consent dialog)
     startVideo [cameraID]      --> starts recording the video
     stopVideo                  --> stop recording the video and return the video file
     startAudio                 --> starts recording the audio

@@ -19,10 +19,14 @@ Sortie : PASS/FAIL par etape + code de sortie 0 si tout passe.
 import os
 import sys
 import json
+import glob
 import time
 import random
+import shutil
+import base64
 import socket
 import struct
+import tempfile
 import threading
 
 # Ne pas laisser un token d'environnement perturber le test
@@ -349,6 +353,31 @@ def main():
               f"historyA={list(sess_a.history)}")
         check("historique de B vide (isole)",
               len(sess_b.history) == 0, f"historyB={list(sess_b.history)}")
+
+        # --- 2b. Reponse binaire screenshot-image sauvegardee dans Dumps/ ---
+        print("\n[2b] Capture d'ecran (payload binaire screenshot-image)")
+        old_dump_dir = ms.DUMP_DIR
+        tmp_dump = tempfile.mkdtemp(prefix="ebola_dumps_")
+        try:
+            ms.DUMP_DIR = tmp_dump
+            png_bytes = b"\x89PNG\r\n\x1a\n" + b"screenshot-test-payload"
+            a.send_frame("screenshot-image", base64.b64encode(png_bytes).decode("ascii"))
+            saved = wait_until(lambda: len(glob.glob(
+                os.path.join(tmp_dump, "Screenshot_device-A_*.png"))) == 1, 3.0)
+            paths = glob.glob(os.path.join(tmp_dump, "Screenshot_device-A_*.png"))
+            check("screenshot-image sauvegarde dans Dumps/Screenshot_<client>_*.png",
+                  saved and len(paths) == 1, f"paths={paths}")
+            if paths:
+                with open(paths[0], "rb") as f:
+                    check("contenu PNG decode identique au payload envoye",
+                          f.read() == png_bytes)
+            check("entree screenshot-image dans l'historique de A",
+                  wait_until(lambda: any(act == "screenshot-image"
+                                         for (_, act, _) in sess_a.history), 2.0),
+                  f"history={list(sess_a.history)}")
+        finally:
+            ms.DUMP_DIR = old_dump_dir
+            shutil.rmtree(tmp_dump, ignore_errors=True)
 
         # --- 3. Bascule vers B ---
         print("\n[3] Bascule du terminal actif vers B")

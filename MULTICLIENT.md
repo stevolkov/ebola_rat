@@ -165,6 +165,7 @@ et repasse dans sa boucle de reconnexion.
 | `startAudio` / `stopAudio` | `startaudio` / `stopaudio` (ack) puis `audio` (statut) et `stopaudio-data` (base64 `.m4a`) | Service de fond interne **sans notification dédiée** ; le fichier est sauvegardé dans `Dumps/Audio_*.m4a` |
 | `startVideo <id>` / `stopVideo` | `startvideo` / `stopvideo` (ack) puis `video` (statut) et `stopvideo-data` (base64 `.mp4`) | Service de fond interne **sans notification dédiée** ; `Usage: startVideo <cameraId>` si id invalide ; erreurs caméra/surface renvoyées en frame `video` ; fichier sauvegardé dans `Dumps/Video_*.mp4` |
 | `shell` | `shell` + `shell-result` | shell interactif simplifié |
+| `screenshot` / `screencap` | `screenshot` (statut) + `screenshot-image` (PNG base64) | Capture d'écran : root (`su -c screencap -p`, silencieux) sinon repli `MediaProjection` via `ScreenshotActivity` (dialogue de consentement système sur l'appareil) ; image sauvegardée dans `Dumps/Screenshot_*.png` ; erreur claire en frame `screenshot` si indisponible (jamais de fermeture de session) |
 | `takepic <id>` | `takepic` + `takepic-image` | image base64 dans une frame payload ; sauvegardée dans `Dumps/Image_*.jpg` ; `Usage: takepic <cameraId> (voir camList)` si id manquant/invalide ; erreur caméra renvoyée en frame `takepic` |
 | `clear` | `clear` | |
 | `exit` / `bye` | `bye` | ferme la connexion |
@@ -187,6 +188,7 @@ et repasse dans sa boucle de reconnexion.
 - `logs <ref|client ...|active>` affiche l'historique d'une session.
 - Les payloads binaires base64 sont décodés et sauvegardés dans `Dumps/` :
   `Image_<clientId>_<timestamp>.jpg` (`takepic-image`/`image`),
+  `Screenshot_<clientId>_<timestamp>.png` (`screenshot-image`),
   `Audio_<clientId>_<timestamp>.m4a` (`stopaudio-data`) et
   `Video_<clientId>_<timestamp>.mp4` (`stopvideo-data`). En cas de base64
   invalide, un message clair est affiché à la place.
@@ -264,7 +266,7 @@ et repasse dans sa boucle de reconnexion.
 |---------|--------|-------------|
 | `multiclient_server.py` | **Nouveau** | `MultiClientServer`, `SessionManager`, `ClientSession`, `CommandRouter`, framing, reaper, logs, auth token. |
 | `ebolarat.py` | **Modifié** | `--shell` lance `MultiClientServer` (multi-client par défaut). `--legacy` garde `get_shell` mono-client. Ajout de `--token`. |
-| `test_multiclient.py` | **Nouveau** | Test d'intégration automatisé (3 clients simulés + clients auto-reconnectés, 52 assertions : routage isolé, heartbeat, zombie/hello-nack, redémarrage serveur, sessions/labels/préfixes/`@`/`send`/`all`). |
+| `test_multiclient.py` | **Nouveau** | Test d'intégration automatisé (3 clients simulés + clients auto-reconnectés, 55 assertions : routage isolé, heartbeat, zombie/hello-nack, redémarrage serveur, sessions/labels/préfixes/`@`/`send`/`all`, sauvegarde `Dumps/Screenshot_*.png`). |
 | `utils.py` | **Modifié** | Build Gradle de `Android_Code` (JDK 17/SDK 34), injection IP/port/icône/`--token` dans `config.java` puis restauration. |
 
 ### Côté Android (Java)
@@ -277,11 +279,13 @@ et repasse dans sa boucle de reconnexion.
 | `MainActivity.java` | **Modifié** | Lance `mainService` (foreground) puis `finish()`. |
 | `mainService.java` | **Modifié** | Démarre `TcpClient` (garde anti-doublon), `START_STICKY`. |
 | `Payloads/CameraPreview.java` | **Modifié** | Ajout du `PhotoCallback` (mode multi-client) ; capture/compression sur worker ; legacy conservé. |
+| `Payloads/ScreenCapture.java` | **Nouveau** | Capture d'écran : root (`su -c screencap -p`, fichier temporaire cache supprimé) puis repli `MediaProjection` (`VirtualDisplay`/`ImageReader`, PNG base64, timeout, libération complète) ; sérialisation des demandes. |
+| `ScreenshotActivity.java` | **Nouveau** | Activité transparente de secours non-root : demande le consentement système `MediaProjection`, capture une image unique via `ScreenCapture.captureProjection`, se ferme (timeout 60 s, `excludeFromRecents`). |
 | `Payloads/locationManager.java`, `readSMS.java`, `readCallLogs.java`, `vibrate.java`, `ipAddr.java` | **Modifiés** | Version headless/robuste (plus d'Activity requise), gestion permissions et erreurs. |
 | `Payloads/audioManager.java`, `videoRecorder.java` | **Modifiés** | Envoi des statuts et fichiers audio/vidéo via frames `TcpClient` (plus d'écriture sur `tcpConnection.out`). |
 | `functions.java` | **Modifié** | `getPhoneNumber(Context)` (vrais subId), `readFromClipboard(Context)`. |
 | `config.java` | **Modifié** | Ajout de `TOKEN`. |
-| `AndroidManifest.xml` | **Modifié** | Ajout de `android.permission.FOREGROUND_SERVICE`. |
+| `AndroidManifest.xml` | **Modifié** | Ajout de `android.permission.FOREGROUND_SERVICE` et de l'activité transparente `ScreenshotActivity` (non exportée, absente des récents). |
 | `tcpConnection.java` | **Non modifié** | Conservé pour compatibilité legacy mono-client. |
 
 ---
@@ -486,10 +490,12 @@ python ebolarat.py --build -i <IP> -p <PORT> -o app.apk --token <SECRET>
   CLI serveur.
 - TLS non activé (TCP en clair) ; l'auth par token partagé est optionnelle.
 - `getLocation` fonctionne sans Activity : il renvoie le meilleur dernier point connu (GPS/réseau/passif) ou tente un point frais pendant ~6 s. Si la localisation est désactivée ou qu'aucune position n'existe encore, la réponse l'explique explicitement au lieu de couper la session.
+- `screenshot` (alias `screencap`) capture l'écran de l'appareil : sur appareil **rooté**, via `su -c screencap -p` dans le cache privé (fichier temporaire supprimé aussitôt, aucun affichage) ; sans root, repli `MediaProjection` via l'activité transparente `ScreenshotActivity` qui affiche le dialogue de consentement système puis renvoie l'image PNG en base64 (`screenshot-image`, sauvegardée dans `Dumps/`). Sans root ni consentement, la commande renvoie une erreur claire sans fermer la session.
 - `takepic` nécessite un `cameraId` valide (`camList`) ; la photo est envoyée en base64 (JPEG) et sauvegardée dans `Dumps/` côté serveur.
 - `startVideo` crée un overlay 1×1 (surface de prévisualisation) et enregistre en MP4 (H.264/AAC, repli sans audio si le micro est indisponible) ; `stopVideo` renvoie la vidéo encodée en base64 (limite 8 Mio). `stopAudio` renvoie le `.m4a` base64 (limite 6 Mio).
 - **Discrétion côté appareil** : aucune commande n'écrit dans le stockage partagé, la galerie, les téléchargements ou le presse-papiers, et aucune n'affiche d'UI.
   - `takepic` garde l'image en mémoire (aucun fichier sur le téléphone), sans aperçu, et demande la désactivation du son d'obturateur (`enableShutterSound(false)`, ignorée si le constructeur force le son).
   - `startAudio`/`startVideo` écrivent uniquement dans le cache privé de l'app (`/data/user/0/<pkg>/cache/`) et suppriment le fichier temporaire dès l'arrêt ; `audioManager`/`videoRecorder` tournent comme services de fond internes sans notification dédiée (seule la notification permanente de `mainService`, exigée par Android 8+ pour un service de premier plan, reste visible).
+  - `screenshot` : root = silencieux (fichier temporaire dans le cache privé supprimé immédiatement) ; repli non-root = le dialogue système de consentement `MediaProjection` apparaît sur l'appareil et l'indicateur système de capture reste actif le temps de la capture (session refermée dès l'image obtenue).
   - `vibrate` vibre par conception.
   - Limites imposées par l'OS, non contournables par l'app : sur Android 12+ les indicateurs système de confidentialité (point/icône caméra et microphone dans la barre d'état) apparaissent pendant `takepic`, `startAudio`, `startVideo`, et l'indicateur de localisation peut apparaître lors d'une demande de position fraîche (`getLocation`).
