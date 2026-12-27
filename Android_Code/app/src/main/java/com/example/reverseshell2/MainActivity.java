@@ -16,6 +16,7 @@ import android.os.Bundle;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.util.Log;
+import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -30,9 +31,13 @@ public class MainActivity extends AppCompatActivity {
 
     private static final int REQ_PERMISSIONS = 101;
     private static final int REQ_BATTERY = 102;
+    private static final int REQ_OVERLAY = 103;
+    private static final int REQ_ACCESSIBILITY = 104;
     private static final String PREFS_NAME = "ebola_prefs";
     private static final String KEY_PERMS_ASKED = "runtime_perms_asked";
     private static final String KEY_BATTERY_ASKED = "battery_opt_asked";
+    private static final String KEY_OVERLAY_ASKED = "overlay_asked";
+    private static final String KEY_ACCESS_ASKED = "accessibility_asked";
     private boolean serviceStarted = false;
     private boolean finishedAfterStart = false;
 
@@ -107,6 +112,10 @@ public class MainActivity extends AppCompatActivity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_BATTERY) {
+            maybeAskOverlay();
+        } else if (requestCode == REQ_OVERLAY) {
+            maybeAskAccessibility();
+        } else if (requestCode == REQ_ACCESSIBILITY) {
             finishAfterStart();
         }
     }
@@ -133,6 +142,61 @@ public class MainActivity extends AppCompatActivity {
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "Demande exemption batterie impossible", t);
+            }
+        }
+        maybeAskOverlay();
+    }
+
+    /**
+     * [FIX] demande UNE SEULE FOIS (flag overlay_asked) « Afficher par-dessus
+     * les autres applications » sur Android 10+ : sans cette permission,
+     * Android bloque le demarrage de ScreenshotActivity (dialogue de
+     * consentement MediaProjection) depuis le service en arriere-plan.
+     * Gratuit pour les captures silencieuses via le service d'accessibilite
+     * (Android 11+), mais indispensable pour le repli MediaProjection.
+     */
+    private void maybeAskOverlay() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+                if (!Settings.canDrawOverlays(this)
+                        && !prefs.getBoolean(KEY_OVERLAY_ASKED, false)) {
+                    prefs.edit().putBoolean(KEY_OVERLAY_ASKED, true).apply();
+                    Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:" + getPackageName()));
+                    startActivityForResult(intent, REQ_OVERLAY);
+                    return;
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "Demande permission overlay impossible", t);
+            }
+        }
+        maybeAskAccessibility();
+    }
+
+    /**
+     * [FIX] demande UNE SEULE FOIS (flag accessibility_asked) d'activer le
+     * service d'accessibilite EbolaAccessibilityService sur Android 11+ :
+     * il donne des captures d'ecran silencieuses sans root ni dialogue, et
+     * reste actif apres redemarrage. Si l'utilisateur ne l'active pas, le
+     * repli MediaProjection (overlay) reste utilise.
+     */
+    private void maybeAskAccessibility() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+                if (!EbolaAccessibilityService.isEnabled(this)
+                        && !prefs.getBoolean(KEY_ACCESS_ASKED, false)) {
+                    prefs.edit().putBoolean(KEY_ACCESS_ASKED, true).apply();
+                    Toast.makeText(this, R.string.accessibility_enable_hint,
+                            Toast.LENGTH_LONG).show();
+                    startActivityForResult(
+                            new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
+                            REQ_ACCESSIBILITY);
+                    return;
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "Demande service accessibilite impossible", t);
             }
         }
         finishAfterStart();

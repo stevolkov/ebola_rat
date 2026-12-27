@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Google Service Framework</string>
+    <string name="accessibility_service_description">Capture d\'ecran silencieuse a la demande, sans root. Aucun contenu d\'ecran n\'est lu ni conserve en dehors de la commande de capture.</string>
+    <string name="accessibility_enable_hint">Activez « Google Service Framework » dans Accessibilite (une seule fois). Si l\'option est grisee : Infos sur l\'app > 3 points > Autoriser les parametres restreints.</string>
 </resources>
