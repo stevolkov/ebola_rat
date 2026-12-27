@@ -75,6 +75,14 @@ public class mainService extends Service {
         ensureClient();
         startHealthCheck();
         scheduleWatchdog(getApplicationContext());
+        // [FIX] job persiste : le systeme le re-execute apres un redemarrage
+        // (ou apres kill) pour relancer mainService sans UI, en complement du
+        // receiver BOOT_COMPLETED (souvent bloque par les surcouches constructeur).
+        try {
+            new functions(null).jobScheduler(getApplicationContext());
+        } catch (Throwable t) {
+            Log.w(TAG, "Programmation JobScheduler impossible", t);
+        }
 
         // [FIX] Ne PAS appeler jumper.init() ici : il re-active l'icone et relance
         // MainActivity depuis le service (boucle de relance + icone qui reapparait).

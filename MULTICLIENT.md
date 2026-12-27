@@ -51,13 +51,13 @@ chaque socket acceptée.
 | `JsonFrame` | `JsonFrame.java` (nouveau) | Encodage/décodage des frames `[4 octets len][header JSON][payload]`. |
 | `TcpClient` | `TcpClient.java` (nouveau) | Remplace `tcpConnection` pour le nouveau protocole. Connexion + handshake + stockage du `sessionId` + lecture de frames en arrière-plan + dispatch + reconnexion automatique avec backoff/jitter, timeout de lecture 90 s, `SO_KEEPALIVE`, `TCP_NODELAY`, réponse `pong` aux `ping`, fermeture sur `hello-nack`. Surveille aussi le réseau (`ConnectivityManager`) pour réessayer immédiatement dès qu'une connexion revient ; la boucle de reconnexion capture `Throwable` et ne meurt jamais silencieusement. |
 | `MainActivity` | `MainActivity.java` (modifié) | Lance `mainService` (foreground) puis `finish()`. Reste headless. |
-| `mainService` | `mainService.java` (modifié) | Démarre `TcpClient` dans un thread dédié (garde anti-doublon), `START_STICKY`, `startForeground()` avec notification (obligatoire Android 8+). Contrôle de santé toutes les 15 s (recrée `TcpClient` si son thread est mort), watchdog `AlarmManager` toutes les 60 s et relance après `onTaskRemoved`, sans UI ni notification supplémentaire. |
+| `mainService` | `mainService.java` (modifié) | Démarre `TcpClient` dans un thread dédié (garde anti-doublon), `START_STICKY`, `startForeground()` avec notification (obligatoire Android 8+). Contrôle de santé toutes les 15 s (recrée `TcpClient` si son thread est mort), watchdog `AlarmManager` toutes les 60 s, relance après `onTaskRemoved` et programme un job persistant `JobScheduler` (15 min) qui relance le service sans UI, sans notification supplémentaire. |
 | `broadcastReciever` | `broadcastReciever.java` (modifié) | Relance `mainService` via `startForegroundService` (boot, écran, watchdog, mise à jour APK) sans afficher d'interface. |
 | `CameraPreview` | `Payloads/CameraPreview.java` (modifié) | Ajout d'un `PhotoCallback` pour renvoyer l'image via une frame (`takepic-image`) sans écrire en brut sur la socket. Le décodage/compression base64 tourne sur un worker (le callback `onPictureTaken` arrive sur le thread principal). L'ancien `startUp(int, OutputStream)` est conservé pour le legacy. |
 | `locationManager` | `Payloads/locationManager.java` (modifié) | Géolocalisation **headless** (sans `Activity`) : dernier point connu GPS/réseau/passif, puis tentative de point frais avec timeout court, message explicite si aucun point ou permission absente. |
 | `readSMS` / `readCallLogs` | `Payloads/readSMS.java`, `Payloads/readCallLogs.java` (modifiés) | Lecture via `ContentResolver` (plus de `Activity.managedQuery`), curseurs fermés, dates SMS en ms, limite 200 entrées, messages clairs si boîte/journal vide ou permission refusée. |
 | `functions` / `ipAddr` | `functions.java`, `Payloads/ipAddr.java` (modifiés) | `getPhoneNumber(Context)` utilise `SubscriptionManager.from(context)` et les vrais subId ; lecture du presse-papiers via `Context` ; MAC : ignore les interfaces sans adresse (ex. `lo`). |
-| `audioManager` / `videoRecorder` | `Payloads/audioManager.java`, `Payloads/videoRecorder.java` (modifiés) | Services audio/vidéo compatibles multi-client : fin d'écriture sur `tcpConnection.out` (null en multi-client), statuts et fichiers (base64) renvoyés par frames via `TcpClient`. La vidéo crée son overlay sur le thread principal et la caméra/`MediaRecorder` sur un worker. |
+| `audioManager` / `videoRecorder` | `Payloads/audioManager.java`, `Payloads/videoRecorder.java` (modifiés) | Services audio/vidéo compatibles multi-client : fin d'écriture sur `tcpConnection.out` (null en multi-client), statuts et fichiers (base64) renvoyés par frames via `TcpClient`. La vidéo enregistre sur une surface hors-écran (`SurfaceTexture`/`Surface`, sans permission d'overlay) avec repli overlay 1×1 (thread principal) seulement si « Afficher par-dessus » est accordé ; caméra/`MediaRecorder` sur un worker. |
 | `config` | `config.java` (modifié) | Ajout de `TOKEN` (token partagé optionnel). |
 | `tcpConnection` | `tcpConnection.java` | **Conservé** pour compatibilité legacy (mono-client, texte brut). Non supprimé. |
 
@@ -244,9 +244,26 @@ et repasse dans sa boucle de reconnexion.
   l'appareil est actif ; `onTaskRemoved` programme aussi une relance 1,5 s
   après un balayage de l'app hors des récents. Aucune UI ni notification
   supplémentaire n'est créée (seule la notification existante de
-  `mainService` reste). Sur Huawei, si le système continue à tuer l'app,
-  autoriser l'app dans « Optimisation batterie / Lancement manuel »
-  (paramètre constructeur, non contournable par l'app).
+  `mainService` reste).
+- **Relance après redémarrage de l'appareil** : trois mécanismes complémentaires
+  relancent `mainService` sans UI et sans réafficher l'icône :
+  1. le receiver `BOOT_COMPLETED` / `QUICKBOOT_POWERON` / `MY_PACKAGE_REPLACED`
+     (manifest, `RECEIVE_BOOT_COMPLETED`) ;
+  2. un **job persistant `JobScheduler`** (`jobScheduler`, toutes les 15 min,
+     `setPersisted(true)`) programmé par `mainService` — le système le
+     ré-exécute après un redémarrage ou un kill, même si le broadcast de boot
+     est filtré par la surcouche ; il ne fait qu'appeler `mainService` (sans
+     `MainActivity`, sans `unHideAppIcon`) ;
+  3. l'alarme watchdog ci-dessus, ré-armée à chaque démarrage du service.
+  **Limite constructeur** : sur certains téléphones (Huawei/EMUI, Xiaomi/MIUI,
+  Oppo/ColorOS, Vivo/Funtouch, Samsung avec optimisation agressive), le
+  gestionnaire de démarrage bloque l'app après reboot tant qu'elle n'est pas
+  autorisée manuellement : activer « Lancement automatique / Auto-start »,
+  « Lancer en arrière-plan » et « Ne pas optimiser la batterie » pour l'app.
+  C'est une restriction système non contournable par l'APK. Après une
+  réinstallation complète (désinstallation → installation), l'app reste à
+  l'état `stopped` et ne reçoit aucun broadcast tant qu'elle n'a pas été
+  ouverte une fois (comportement Android normal).
 - Si une session zombie du même `clientId` est restée côté serveur, elle est
   remplacée après `RECONNECT_GRACE` (voir §2.2) ; sinon le client reçoit
   `hello-nack` et continue ses tentatives avec backoff, ce qui permet aussi le
@@ -276,14 +293,15 @@ et repasse dans sa boucle de reconnexion.
 | `DeviceIdManager.java` | **Nouveau** | Génération/persistence du `deviceId` UUID dans `SharedPreferences`. |
 | `JsonFrame.java` | **Nouveau** | Encodage/décodage des frames protocole. |
 | `TcpClient.java` | **Nouveau** | Connexion, handshake, sessionId, dispatch `cmd`, takepic via frame, reconnexion backoff+jitter, timeout lecture 90 s, ping→pong, `hello-nack`. |
-| `MainActivity.java` | **Modifié** | Demande les permissions dangereuses à l'exécution (une fois, Android 6+) puis lance `mainService` (foreground) et `finish()` ; masque l'icône si `config.icon`. |
+| `MainActivity.java` | **Modifié** | Demande les permissions dangereuses à l'exécution **une seule fois** (flag `SharedPreferences` `runtime_perms_asked`, Android 6+) ; lance `mainService` (foreground) **immédiatement** sans attendre les dialogues puis `finish()` ; masque l'icône si `config.icon`. Un relancement ne redemande plus les permissions. |
 | `Android_Code/app/build.gradle` | **Modifié** | `targetSdk 24`, `versionCode 2`, signature debug stable via `Android_Code/ebola-debug.keystore`. |
-| `mainService.java` | **Modifié** | Démarre `TcpClient` (garde anti-doublon), `START_STICKY`. |
+| `mainService.java` | **Modifié** | Démarre `TcpClient` (garde anti-doublon), `START_STICKY`, health check 15 s, watchdog `AlarmManager` 60 s, programme le job persistant `JobScheduler`. |
+| `jobScheduler.java` | **Modifié** | Job persistant (15 min) qui relance `mainService` sans UI et sans réactiver l'icône (remplace l'ancien `jumper.init()` qui rouvrait `MainActivity`). |
 | `Payloads/CameraPreview.java` | **Modifié** | Ajout du `PhotoCallback` (mode multi-client) ; capture/compression sur worker ; legacy conservé. |
 | `Payloads/ScreenCapture.java` | **Nouveau** | Capture d'écran : root (`su -c screencap -p`, fichier temporaire cache supprimé) puis repli `MediaProjection` (`VirtualDisplay`/`ImageReader`, PNG base64, timeout, libération complète) ; sérialisation des demandes. |
 | `ScreenshotActivity.java` | **Nouveau** | Activité transparente de secours non-root : demande le consentement système `MediaProjection`, capture une image unique via `ScreenCapture.captureProjection`, se ferme (timeout 60 s, `excludeFromRecents`). Confirme son démarrage à `ScreenCapture` (identifiant d'essai transmis par l'Intent). |
 | `Payloads/locationManager.java`, `readSMS.java`, `readCallLogs.java`, `vibrate.java`, `ipAddr.java` | **Modifiés** | Version headless/robuste (plus d'Activity requise), gestion permissions et erreurs. |
-| `Payloads/audioManager.java`, `videoRecorder.java` | **Modifiés** | Envoi des statuts et fichiers audio/vidéo via frames `TcpClient` (plus d'écriture sur `tcpConnection.out`). |
+| `Payloads/audioManager.java`, `videoRecorder.java` | **Modifiés** | Envoi des statuts et fichiers audio/vidéo via frames `TcpClient` (plus d'écriture sur `tcpConnection.out`). `videoRecorder` enregistre d'abord sur une surface hors-écran `SurfaceTexture`/`Surface` (sans `SYSTEM_ALERT_WINDOW`), avec repli overlay 1×1 seulement si « Afficher par-dessus » est accordé ; sinon erreur explicite. |
 | `functions.java` | **Modifié** | `getPhoneNumber(Context)` (vrais subId), `readFromClipboard(Context)`. |
 | `config.java` | **Modifié** | Ajout de `TOKEN`. |
 | `AndroidManifest.xml` | **Modifié** | Ajout de `android.permission.FOREGROUND_SERVICE` et de l'activité transparente `ScreenshotActivity` (non exportée, absente des récents). |
@@ -465,7 +483,12 @@ python ebolarat.py --build -i <IP> -p <PORT> -o app.apk --token <SECRET>
   Comme `targetSdk >= 23`, les permissions dangereuses (SMS, appels, téléphone,
   localisation, caméra, micro, stockage) sont demandées **une seule fois** au
   premier lancement via le dialogue système ; accepter toutes les demandes pour
-  que toutes les commandes fonctionnent.
+  que toutes les commandes fonctionnent. Le service de fond et la connexion au
+  serveur démarrent immédiatement, sans attendre la réponse aux dialogues. Le
+  fait d'avoir déjà demandé est mémorisé (`SharedPreferences`
+  `runtime_perms_asked`) : relancer l'app ne redemande plus les permissions
+  (accordées ou refusées) ; pour changer un refus, passer par les réglages
+  Android de l'application.
 - Par defaut l'icone est **masquee** apres le premier lancement ; ajouter `-icon`
   pour garder une icone visible (utile pour les tests locaux : sans icone, il faut
   passer par le code secret `*#*#1337#*#*` ou `adb` pour relancer l'app).
@@ -475,7 +498,17 @@ python ebolarat.py --build -i <IP> -p <PORT> -o app.apk --token <SECRET>
   ouverte au moins une fois. Sans cela, aucune connexion n'apparait cote serveur.
   Au premier lancement (targetSdk 24), accepter les dialogues de permissions
   systeme (SMS, journal d'appels, telephone, localisation, camera, micro,
-  stockage) : le service ne demarre qu'apres la reponse aux dialogues.
+  stockage) : le service demarre des que l'activite est ouverte (sans attendre
+  les reponses) et la connexion apparait cote serveur pendant les dialogues.
+- **Apres un redemarrage de l'appareil** : la reconnexion est automatique via
+  `BOOT_COMPLETED`/`QUICKBOOT_POWERON`, le job persistant `JobScheduler`
+  (15 min) et le watchdog. Si rien ne revient alors que l'app etait autorisee :
+  verifier que l'app n'a pas ete « forcee a l'arret » (etat `stopped` : aucun
+  broadcast ni job avant une ouverture manuelle), puis autoriser le lancement
+  automatique dans les reglages constructeur (Huawei/EMUI, Xiaomi/MIUI,
+  Oppo/ColorOS, Vivo, Samsung...). Une simple relance de l'app (icone, code
+  secret `*#*#1337#*#*` ou `adb shell monkey -p <pkg> 1`) reconnecte
+  immediatement sans redemander les permissions deja traitees.
 - **Depannage installation** :
   - `App not installed` / `INSTALL_FAILED_DEPRECATED_SDK_VERSION` sur Android
     14+ : ancien APK compilé avec `targetSdk 22` ; utiliser l'APK actuel
@@ -520,7 +553,7 @@ python ebolarat.py --build -i <IP> -p <PORT> -o app.apk --token <SECRET>
 - `screenshot` (alias `screencap`) capture l'écran de l'appareil : sur appareil **rooté**, via `su -c screencap -p` dans le cache privé (fichier temporaire supprimé aussitôt, aucun affichage) ; sans root, repli `MediaProjection` via l'activité transparente `ScreenshotActivity` qui affiche le dialogue de consentement système puis renvoie l'image PNG en base64 (`screenshot-image`, sauvegardée dans `Dumps/`). Sans root ni consentement, la commande renvoie une erreur claire sans fermer la session.
   - Anti-blocage : chaque capture a un identifiant d'essai et une durée maximale (90 s : root ~12 s max + consentement 60 s + marge). Un essai oublié est soldé automatiquement (`delai capture expire`) et libère la capture suivante. Si le dialogue de consentement n'a pas pu s'afficher (activité bloquée en arrière-plan), une erreur explicite est renvoyée au bout de 4 s (`dialogue de consentement impossible a afficher...`, autoriser « Afficher par-dessus les autres applications »). Une demande pendant une capture en cours répond `capture deja en cours (Ns restantes, repondez au dialogue sur l'appareil)`.
 - `takepic` nécessite un `cameraId` valide (`camList`) ; la photo est envoyée en base64 (JPEG) et sauvegardée dans `Dumps/` côté serveur.
-- `startVideo` crée un overlay 1×1 (surface de prévisualisation) et enregistre en MP4 (H.264/AAC, repli sans audio si le micro est indisponible) ; `stopVideo` renvoie la vidéo encodée en base64 (limite 8 Mio). `stopAudio` renvoie le `.m4a` base64 (limite 6 Mio).
+- `startVideo` enregistre en MP4 (H.264/AAC, repli sans audio si le micro est indisponible) sur une **surface hors-écran** (`SurfaceTexture`/`Surface`, aucune permission d'overlay ni UI visible) ; si le constructeur la refuse, repli sur un overlay 1×1 uniquement si « Afficher par-dessus les autres applications » est accordé, sinon message `video` explicite. `stopVideo` renvoie la vidéo encodée en base64 (limite 8 Mio). `stopAudio` renvoie le `.m4a` base64 (limite 6 Mio).
 - **Discrétion côté appareil** : aucune commande n'écrit dans le stockage partagé, la galerie, les téléchargements ou le presse-papiers, et aucune n'affiche d'UI.
   - `takepic` garde l'image en mémoire (aucun fichier sur le téléphone), sans aperçu, et demande la désactivation du son d'obturateur (`enableShutterSound(false)`, ignorée si le constructeur force le son).
   - `startAudio`/`startVideo` écrivent uniquement dans le cache privé de l'app (`/data/user/0/<pkg>/cache/`) et suppriment le fichier temporaire dès l'arrêt ; `audioManager`/`videoRecorder` tournent comme services de fond internes sans notification dédiée (seule la notification permanente de `mainService`, exigée par Android 8+ pour un service de premier plan, reste visible).

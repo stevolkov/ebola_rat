@@ -4,6 +4,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.PixelFormat;
+import android.graphics.SurfaceTexture;
 import android.hardware.Camera;
 import android.media.CamcorderProfile;
 import android.media.MediaRecorder;
@@ -11,9 +12,11 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.provider.Settings;
 import android.util.Base64;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.WindowManager;
@@ -34,24 +37,30 @@ import java.util.concurrent.Executors;
  * [FIX] plus d'ecriture sur tcpConnection.out (null en multi-client) : les
  * statuts et la video (base64) sont renvoyes par frames via TcpClient.
  *
- * [FIX] SurfaceView + WindowManager.addView sont crees sur le thread principal
- * (la creation d'un SurfaceView exige un Looper : la faire sur le worker
- * levait "Can't create handler inside thread that has not called Looper.prepare()").
- * Camera.open/MediaRecorder restent sur le worker pour ne pas bloquer l'UI.
- *
  * [FIX] discretion : service de fond interne SANS foreground/notification
  * dediee (mainService est deja le service de premier plan de l'app). La video
  * temporaire reste dans le cache prive de l'app (invisible de la galerie /
  * stockage partage) et est supprimee des l'arret.
+ *
+ * [FIX] plus de dependance a SYSTEM_ALERT_WINDOW : l'enregistrement utilise
+ * d'abord une surface hors-ecran (SurfaceTexture / Surface jamais affichee,
+ * aucune permission requise). Si le constructeur la refuse, repli sur
+ * l'overlay 1x1 uniquement si "Afficher par-dessus les autres applications"
+ * est accorde ; sinon erreur claire expliquant quoi autoriser.
  */
 public class videoRecorder extends Service {
 
     private static final String TAG = "videoRecorderClass";
     private static final int MAX_VIDEO_BYTES = 8 * 1024 * 1024;
     private static final long START_TIMEOUT_MS = 8000;
+    private static final int OFFSCREEN_WIDTH = 640;
+    private static final int OFFSCREEN_HEIGHT = 480;
 
     private WindowManager windowManager;
     private SurfaceView surfaceView;
+    // Surface hors-ecran (repli sans overlay) : a liberer explicitement.
+    private Surface previewSurface = null;
+    private SurfaceTexture previewTexture = null;
     private Camera camera = null;
     private MediaRecorder mediaRecorder = null;
     private File videoFile;
@@ -81,7 +90,7 @@ public class videoRecorder extends Service {
                 camId = Integer.parseInt(idStr == null ? "" : idStr.trim());
             } catch (Exception e) {
                 TcpClient.sendFromService("video", "Usage: startVideo <cameraId> (voir camList).\n");
-                
+
                 stopSelf();
                 return START_NOT_STICKY;
             }
@@ -111,7 +120,7 @@ public class videoRecorder extends Service {
                 }
             });
         } else {
-            
+
             stopSelf();
         }
         return START_NOT_STICKY;
@@ -133,19 +142,52 @@ public class videoRecorder extends Service {
                 starting = false;
                 generation++;
                 TcpClient.sendFromService("video", "Erreur video : stockage cache inaccessible (" + e.getMessage() + ").\n");
-                
+
                 stopSelf();
                 return;
             }
         }
 
-        final WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
-        if (wm == null) {
-            failStart(gen, "Erreur video : WindowManager indisponible.\n");
+        // 1) Surface hors-ecran : aucune permission d'affichage par-dessus requise.
+        String offscreenError;
+        try {
+            startRecorderOnSurface(cameraID, gen, null);
             return;
+        } catch (Throwable t) {
+            offscreenError = (t.getMessage() == null || t.getMessage().isEmpty())
+                    ? t.toString() : t.getMessage();
+            Log.w(TAG, "Surface hors-ecran refusee (" + offscreenError + "), repli overlay si autorise");
         }
 
-        // [FIX] SurfaceView + addView doivent tourner sur le main thread (Looper).
+        // 2) Repli overlay 1x1 uniquement si l'app peut dessiner par-dessus les autres apps.
+        if (!canUseOverlay()) {
+            failStart(gen, "Erreur video : surface hors-ecran refusee (" + offscreenError +
+                    ") et permission \"Afficher par-dessus les autres applications\" non accordee. " +
+                    "Autorisez-la pour cette app dans les reglages systeme puis relancez startVideo.\n");
+            return;
+        }
+        startOverlay(cameraID, gen);
+    }
+
+    /**
+     * True si l'overlay TYPE_APPLICATION_OVERLAY est utilisable (Android 8+ :
+     * necessite SYSTEM_ALERT_WINDOW accorde). Avant Android 8, TYPE_TOAST ne
+     * demande aucune permission.
+     */
+    private boolean canUseOverlay() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                return Settings.canDrawOverlays(getApplicationContext());
+            } catch (Throwable t) {
+                Log.w(TAG, "canDrawOverlays error", t);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Repli : SurfaceView 1x1 dans un overlay (main thread), puis camera/recorder sur le worker. */
+    private void startOverlay(final int cameraID, final int gen) {
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
@@ -153,6 +195,11 @@ public class videoRecorder extends Service {
                     if (gen != generation || !starting) {
                         return;
                     }
+                }
+                final WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+                if (wm == null) {
+                    failStart(gen, "Erreur video : WindowManager indisponible.\n");
+                    return;
                 }
                 final SurfaceView sv;
                 try {
@@ -172,6 +219,34 @@ public class videoRecorder extends Service {
                         PixelFormat.TRANSLUCENT);
                 lp.gravity = Gravity.LEFT | Gravity.TOP;
 
+                // Callback enregistre avant addView pour ne pas manquer surfaceCreated.
+                sv.getHolder().addCallback(new SurfaceHolder.Callback() {
+                    @Override
+                    public void surfaceCreated(final SurfaceHolder holder) {
+                        Log.d(TAG, "surfaceCreated gen=" + gen);
+                        // Camera/MediaRecorder sur le worker : pas de travail lourd sur l'UI.
+                        WORKER.submit(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    startRecorderOnSurface(cameraID, gen, holder);
+                                } catch (Throwable t) {
+                                    Log.e(TAG, "startRecorderOnSurface fatal", t);
+                                    failStart(gen, "Erreur demarrage video : " + t.getMessage() + "\n");
+                                }
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+                    }
+
+                    @Override
+                    public void surfaceDestroyed(SurfaceHolder holder) {
+                    }
+                });
+
                 try {
                     wm.addView(sv, lp);
                     Log.d(TAG, "overlay ajoute (type=" + type + ")");
@@ -189,35 +264,7 @@ public class videoRecorder extends Service {
                     surfaceView = sv;
                 }
 
-                sv.getHolder().addCallback(new SurfaceHolder.Callback() {
-                    @Override
-                    public void surfaceCreated(final SurfaceHolder holder) {
-                        Log.d(TAG, "surfaceCreated gen=" + gen);
-                        // Camera/MediaRecorder sur le worker : pas de travail lourd sur l'UI.
-                        WORKER.submit(new Runnable() {
-                            @Override
-                            public void run() {
-                                try {
-                                    startRecorderOnSurface(cameraID, holder, gen);
-                                } catch (Throwable t) {
-                                    Log.e(TAG, "startRecorderOnSurface fatal", t);
-                                    failStart(gen, "Erreur demarrage video : " + t + "\n");
-                                }
-                            }
-                        });
-                    }
-
-                    @Override
-                    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-                    }
-
-                    @Override
-                    public void surfaceDestroyed(SurfaceHolder holder) {
-                    }
-                });
-
-                // [FIX] watchdog : si la surface/camera ne demarre pas, on renvoie une erreur
-                // claire au lieu de laisser la commande sans reponse.
+                // Watchdog : si la surface/camera ne demarre pas, erreur claire.
                 mainHandler.postDelayed(new Runnable() {
                     @Override
                     public void run() {
@@ -228,41 +275,84 @@ public class videoRecorder extends Service {
         });
     }
 
-    private void startRecorderOnSurface(int cameraID, SurfaceHolder holder, int gen) {
+    /**
+     * Ouvre la camera et demarre MediaRecorder sur la surface fournie.
+     * holder == null : cree une surface hors-ecran (SurfaceTexture) liberee a l'arret.
+     * En cas d'echec, libere uniquement les ressources locales et relance l'exception
+     * (l'etat starting/generation n'est pas modifie pour permettre un repli).
+     */
+    private void startRecorderOnSurface(int cameraID, int gen, SurfaceHolder holder) throws Exception {
         synchronized (lock) {
             if (gen != generation || !starting) {
                 return;
             }
-            try {
-                Camera cam = Camera.open(cameraID);
+        }
+        SurfaceTexture st = null;
+        Surface surface = null;
+        Camera cam = null;
+        MediaRecorder mr = null;
+        try {
+            Surface target;
+            if (holder != null) {
+                target = holder.getSurface();
+                if (target == null || !target.isValid()) {
+                    throw new IOException("surface overlay invalide");
+                }
+            } else {
+                st = new SurfaceTexture(0);
+                st.setDefaultBufferSize(OFFSCREEN_WIDTH, OFFSCREEN_HEIGHT);
+                surface = new Surface(st);
+                target = surface;
+            }
+            cam = Camera.open(cameraID);
+            cam.unlock();
+            mr = buildRecorder(cam, cameraID, target);
+            synchronized (lock) {
+                if (gen != generation || !starting) {
+                    releaseRecorderQuietly(mr, cam);
+                    releaseSurfaceQuietly(surface, st);
+                    return;
+                }
                 camera = cam;
-                cam.unlock();
-                MediaRecorder mr = buildRecorder(cam, cameraID, holder);
                 mediaRecorder = mr;
-                mr.start();
+                previewSurface = surface;
+                previewTexture = st;
                 recording = true;
                 starting = false;
-                Log.d(TAG, "enregistrement video demarre cam=" + cameraID);
-                TcpClient.sendFromService("video",
-                        "Enregistrement video demarre (camera " + cameraID + ").\n");
-            } catch (Throwable e) {
-                Log.e(TAG, "startRecorderOnSurface error", e);
-                cleanupLocked();
-                TcpClient.sendFromService("video", "Erreur demarrage video : " + e.getMessage() + "\n");
-                
-                stopSelf();
             }
+            Log.d(TAG, "enregistrement video demarre cam=" + cameraID +
+                    (holder == null ? " (surface hors-ecran)" : " (overlay)"));
+            TcpClient.sendFromService("video",
+                    "Enregistrement video demarre (camera " + cameraID + ").\n");
+        } catch (Throwable t) {
+            releaseRecorderQuietly(mr, cam);
+            releaseSurfaceQuietly(surface, st);
+            if (t instanceof Exception) {
+                throw (Exception) t;
+            }
+            throw new Exception(t.getMessage() == null ? t.toString() : t.getMessage());
         }
     }
 
-    private MediaRecorder buildRecorder(Camera cam, int cameraID, SurfaceHolder holder) throws Exception {
-        Exception firstError = null;
+    private MediaRecorder buildRecorder(Camera cam, int cameraID, Surface target) throws Exception {
+        Throwable firstError = null;
         for (int attempt = 0; attempt < 2; attempt++) {
             boolean withAudio = (attempt == 0);
             MediaRecorder mr = new MediaRecorder();
             try {
+                // Le MediaRecorder precedent a pu reprendre le verrou camera en release().
+                if (attempt > 0) {
+                    try {
+                        cam.reconnect();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                try {
+                    cam.unlock();
+                } catch (Throwable ignored) {
+                }
                 mr.setCamera(cam);
-                mr.setPreviewDisplay(holder.getSurface());
+                mr.setPreviewDisplay(target);
                 if (withAudio) {
                     mr.setAudioSource(MediaRecorder.AudioSource.CAMCORDER);
                 }
@@ -289,6 +379,9 @@ public class videoRecorder extends Service {
                 }
                 mr.setOutputFile(videoFile.getAbsolutePath());
                 mr.prepare();
+                // start() inclus dans l'essai : si le micro echoue au demarrage,
+                // le second essai sans audio peut encore reussir.
+                mr.start();
                 return mr;
             } catch (Throwable t) {
                 try {
@@ -300,13 +393,16 @@ public class videoRecorder extends Service {
                 } catch (Throwable ignored) {
                 }
                 if (attempt == 0) {
-                    firstError = (t instanceof Exception) ? (Exception) t : new Exception(t.getMessage());
+                    firstError = t;
                     Log.w(TAG, "Echec video avec audio, nouvel essai sans audio : " + t.getMessage());
                 } else {
+                    String msg = t.getMessage() == null ? t.toString() : t.getMessage();
                     if (firstError != null) {
-                        throw firstError;
+                        String first = firstError.getMessage() == null
+                                ? firstError.toString() : firstError.getMessage();
+                        throw new Exception("avec audio: " + first + " ; sans audio: " + msg);
                     }
-                    throw (t instanceof Exception) ? (Exception) t : new Exception(t.getMessage());
+                    throw (t instanceof Exception) ? (Exception) t : new Exception(msg);
                 }
             }
         }
@@ -338,7 +434,7 @@ public class videoRecorder extends Service {
         }
         if (shouldSend) {
             TcpClient.sendFromService("video", message);
-            
+
             stopSelf();
         }
     }
@@ -348,6 +444,8 @@ public class videoRecorder extends Service {
         Camera cam;
         WindowManager wm;
         SurfaceView sv;
+        Surface surface;
+        SurfaceTexture texture;
         File file;
         boolean hadRecorder;
         synchronized (lock) {
@@ -356,12 +454,16 @@ public class videoRecorder extends Service {
             cam = camera;
             wm = windowManager;
             sv = surfaceView;
+            surface = previewSurface;
+            texture = previewTexture;
             file = videoFile;
             hadRecorder = recording || starting || mr != null || cam != null;
             mediaRecorder = null;
             camera = null;
             windowManager = null;
             surfaceView = null;
+            previewSurface = null;
+            previewTexture = null;
             videoFile = null;
             recording = false;
             starting = false;
@@ -395,10 +497,11 @@ public class videoRecorder extends Service {
             }
         }
         removeOverlay(wm, sv);
+        releaseSurfaceQuietly(surface, texture);
 
         if (!hadRecorder) {
             TcpClient.sendFromService("video", "Aucun enregistrement video en cours.\n");
-            
+
             stopSelf();
             return;
         }
@@ -423,7 +526,7 @@ public class videoRecorder extends Service {
         if (file != null) {
             file.delete();
         }
-        
+
         stopSelf();
     }
 
@@ -448,17 +551,59 @@ public class videoRecorder extends Service {
         }
     }
 
+    private static void releaseRecorderQuietly(MediaRecorder mr, Camera cam) {
+        if (mr != null) {
+            try {
+                mr.reset();
+            } catch (Throwable ignored) {
+            }
+            try {
+                mr.release();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (cam != null) {
+            try {
+                cam.lock();
+            } catch (Throwable ignored) {
+            }
+            try {
+                cam.release();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void releaseSurfaceQuietly(Surface surface, SurfaceTexture texture) {
+        if (surface != null) {
+            try {
+                surface.release();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (texture != null) {
+            try {
+                texture.release();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private void cleanupLocked() {
         generation++;
         MediaRecorder mr = mediaRecorder;
         Camera cam = camera;
         WindowManager wm = windowManager;
         SurfaceView sv = surfaceView;
+        Surface surface = previewSurface;
+        SurfaceTexture texture = previewTexture;
         File file = videoFile;
         mediaRecorder = null;
         camera = null;
         windowManager = null;
         surfaceView = null;
+        previewSurface = null;
+        previewTexture = null;
         videoFile = null;
         recording = false;
         starting = false;
@@ -483,6 +628,7 @@ public class videoRecorder extends Service {
             }
         }
         removeOverlay(wm, sv);
+        releaseSurfaceQuietly(surface, texture);
         if (file != null) {
             file.delete();
         }
