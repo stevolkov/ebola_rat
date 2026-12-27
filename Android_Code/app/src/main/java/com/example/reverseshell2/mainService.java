@@ -8,10 +8,12 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -43,6 +45,12 @@ public class mainService extends Service {
     private TcpClient tcpClient;
     private Handler healthHandler;
     private BroadcastReceiver wakeReceiver;
+    // [FIX] verrous de connectivite : sans eux, ecran eteint, le CPU part en
+    // veille et la radio Wi-Fi se coupe -> la socket TCP meurt (déconnexions
+    // intempestives toutes les quelques minutes). PARTIAL_WAKE_LOCK garde le CPU
+    // pour traiter les pings/pongs ; le WifiLock garde la radio Wi-Fi active.
+    private PowerManager.WakeLock cpuWakeLock = null;
+    private WifiManager.WifiLock wifiLock = null;
     private final Runnable healthCheck = new Runnable() {
         @Override
         public void run() {
@@ -62,6 +70,7 @@ public class mainService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        acquireConnectivityLocks();
         // [FIX] reveil sur evenements systeme non couverts par le receiver
         // manifest (ecran deverrouille, chargeur branche/debranche) : on
         // s'assure que le client TCP tourne et on re-arme le watchdog.
@@ -90,6 +99,7 @@ public class mainService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         Log.d(TAG, "in");
+        acquireConnectivityLocks();
 
         // [FIX] MainActivity demarre via startForegroundService() : sur Android 8+
         // le service doit appeler startForeground() sous 5 s sinon crash ANR.
@@ -121,6 +131,56 @@ public class mainService extends Service {
         // MainActivity depuis le service (boucle de relance + icone qui reapparait).
         // Le client TCP multi-client est desormais gere directement par le service.
         return START_STICKY;
+    }
+
+    /** [FIX] garde CPU + Wi-Fi eveilles tant que le service de fond tourne. */
+    private void acquireConnectivityLocks() {
+        try {
+            if (cpuWakeLock == null || !cpuWakeLock.isHeld()) {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
+                            "ebola:mainServiceCpu");
+                    cpuWakeLock.setReferenceCounted(false);
+                    cpuWakeLock.acquire();
+                    Log.d(TAG, "PARTIAL_WAKE_LOCK acquis");
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Acquisition PARTIAL_WAKE_LOCK impossible", t);
+        }
+        try {
+            if (wifiLock == null || !wifiLock.isHeld()) {
+                WifiManager wm = (WifiManager) getApplicationContext()
+                        .getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+                            "ebola:mainServiceWifi");
+                    wifiLock.setReferenceCounted(false);
+                    wifiLock.acquire();
+                    Log.d(TAG, "WifiLock haute performance acquis");
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Acquisition WifiLock impossible", t);
+        }
+    }
+
+    private void releaseConnectivityLocks() {
+        try {
+            if (cpuWakeLock != null && cpuWakeLock.isHeld()) {
+                cpuWakeLock.release();
+            }
+        } catch (Throwable ignored) {
+        }
+        cpuWakeLock = null;
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
+            }
+        } catch (Throwable ignored) {
+        }
+        wifiLock = null;
     }
 
     /** [FIX] garde anti-doublon + recree le client si son thread est mort. */
@@ -238,6 +298,7 @@ public class mainService extends Service {
             tcpClient.stopClient();
             tcpClient = null;
         }
+        releaseConnectivityLocks();
         // Meme si le service est detruit, le watchdog continue d'essayer de le relancer.
         scheduleWatchdog(getApplicationContext());
         super.onDestroy();

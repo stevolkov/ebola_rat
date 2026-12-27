@@ -95,7 +95,7 @@ IDLE_TIMEOUT = float(os.environ.get("EBOLARAT_IDLE_TIMEOUT", "600"))  # 10 min p
 HEARTBEAT_INTERVAL = float(os.environ.get("EBOLARAT_HEARTBEAT_INTERVAL", "30"))
 # [FIX] Reconnexion : sans token, une session du meme clientId inactive depuis plus
 # de RECONNECT_GRACE secondes est consideree zombie et remplacee par la nouvelle.
-RECONNECT_GRACE = float(os.environ.get("EBOLARAT_RECONNECT_GRACE", "30"))
+RECONNECT_GRACE = float(os.environ.get("EBOLARAT_RECONNECT_GRACE", "10"))
 
 # [FIX] Verrou d'affichage : evite que les threads lecteurs ecrivent en meme temps
 #       que le prompt CLI (lignes melangees).
@@ -300,9 +300,13 @@ class ClientSession:
             pass
         self.manager.remove(self.session_id)
         # [FIX] si cette session etait le terminal actif, on libere le pointeur
+        # MAIS on memorise le clientId : a sa reconnexion, le serveur re-selectionne
+        # automatiquement la nouvelle session (l'operateur garde son terminal actif).
         with self.server._active_lock:
             if self.server.active_session is self:
                 self.server.active_session = None
+                if self.client_id:
+                    self.server._active_client_id = self.client_id
         with _PRINT_LOCK:
             print(stdOutput("info") +
                   f"Session fermee sessionId={self.session_id} clientId={self.client_id}")
@@ -506,6 +510,20 @@ class ClientSession:
             print(stdOutput("success") +
                   f"Client authentifie clientId={self.client_id} sessionId={self.session_id} "
                   f"model={self.device_info.get('model','?')}")
+        # [FIX] reconnexion automatique de l'ancien terminal actif : si le client
+        # qui vient de se reconnecter etait le terminal actif avant la coupure,
+        # la nouvelle session devient active sans que l'operateur fasse 'use'.
+        restored = False
+        with self.server._active_lock:
+            if (self.server._active_client_id == self.client_id
+                    and self.server.active_session is None):
+                self.server.active_session = self
+                restored = True
+        if restored:
+            with _PRINT_LOCK:
+                print(stdOutput("info") +
+                      f"Terminal actif restaure automatiquement: sessionId={self.session_id} "
+                      f"clientId={self.client_id}")
 
     # ------------------------------------------------------------------
     # API utilisee par le serveur pour piloter ce terminal
@@ -580,6 +598,9 @@ class MultiClientServer:
 
         # Terminal actif selectionne par l'operateur (None = aucun)
         self.active_session = None
+        # [FIX] clientId du terminal actif : conserve apres une deconnexion pour
+        # re-selectionner automatiquement sa nouvelle session a la reconnexion.
+        self._active_client_id = None
         self._active_lock = threading.Lock()
         # Labels utilisateur : alias (minuscule) -> (clientId, libelle affiche)
         # Le label est lie au clientId : il survit donc aux reconnexions du client.
@@ -851,6 +872,7 @@ class MultiClientServer:
         if session and session.is_alive():
             with self._active_lock:
                 self.active_session = session
+                self._active_client_id = session.client_id
             print(stdOutput("success") +
                   f"Terminal actif = sessionId={session.session_id} clientId={session.client_id}")
             return True

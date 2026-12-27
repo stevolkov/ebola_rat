@@ -39,7 +39,7 @@ serveur, chaque connexion disposant de son propre terminal de gestion isolé.
 Bornes de sécurité : `MAX_SESSIONS` (500), `MAX_HEADER_SIZE` (1 MiB),
 `MAX_PAYLOAD_SIZE` (16 MiB), `HANDSHAKE_TIMEOUT` (15 s), `IDLE_TIMEOUT` (600 s
 par défaut, env `EBOLARAT_IDLE_TIMEOUT`), `HEARTBEAT_INTERVAL` (30 s, env
-`EBOLARAT_HEARTBEAT_INTERVAL`), `RECONNECT_GRACE` (30 s, env
+`EBOLARAT_HEARTBEAT_INTERVAL`), `RECONNECT_GRACE` (10 s, env
 `EBOLARAT_RECONNECT_GRACE`). `TCP_NODELAY` et `SO_KEEPALIVE` activés sur
 chaque socket acceptée.
 
@@ -49,9 +49,9 @@ chaque socket acceptée.
 |--------|---------|------|
 | `DeviceIdManager` | `DeviceIdManager.java` (nouveau) | Génère un UUID au premier lancement, le persiste dans `SharedPreferences`. Un deviceId par appareil, indépendant de l'APK. |
 | `JsonFrame` | `JsonFrame.java` (nouveau) | Encodage/décodage des frames `[4 octets len][header JSON][payload]`. |
-| `TcpClient` | `TcpClient.java` (nouveau) | Remplace `tcpConnection` pour le nouveau protocole. Connexion + handshake + stockage du `sessionId` + lecture de frames en arrière-plan + dispatch + reconnexion automatique avec backoff/jitter, timeout de lecture 90 s, `SO_KEEPALIVE`, `TCP_NODELAY`, réponse `pong` aux `ping`, fermeture sur `hello-nack`. Surveille aussi le réseau (`ConnectivityManager`) pour réessayer immédiatement dès qu'une connexion revient ; la boucle de reconnexion capture `Throwable` et ne meurt jamais silencieusement. |
+| `TcpClient` | `TcpClient.java` (nouveau) | Remplace `tcpConnection` pour le nouveau protocole. Connexion + handshake + stockage du `sessionId` + lecture de frames en arrière-plan + dispatch + reconnexion automatique avec backoff/jitter, timeout de lecture 90 s, `SO_KEEPALIVE`, `TCP_NODELAY`, réponse `pong` aux `ping`, fermeture sur `hello-nack`. Surveille le réseau par `registerDefaultNetworkCallback` (API 24+) et ne ferme la socket que si **le réseau qui la porte** est perdu (`onLost` d'un autre réseau ignoré) ; une écriture qui échoue ferme aussi la socket pour reconnecter immédiatement. La boucle de reconnexion capture `Throwable` et ne meurt jamais silencieusement. |
 | `MainActivity` | `MainActivity.java` (modifié) | Lance `mainService` (foreground) immédiatement puis enchaîne une seule fois les demandes runtime, batterie, overlay (Android 10+) et accessibilité (Android 11+) avant `finish()`. Reste headless ; aucun dialogue n'est redemandé aux lancements suivants. |
-| `mainService` | `mainService.java` (modifié) | Démarre `TcpClient` dans un thread dédié (garde anti-doublon), `START_STICKY`, `startForeground()` avec notification (obligatoire Android 8+). Contrôle de santé toutes les 15 s (recrée `TcpClient` si son thread est mort), watchdog `AlarmManager` one-shot **exact + allow-while-idle** (60 s, traversée de Doze, chaîné par le receiver), `onTaskRemoved`, receiver dynamique `SCREEN_ON`/`USER_PRESENT`/`POWER_*`, job persistant `JobScheduler` (15 min) qui relance le service sans UI, sans notification supplémentaire. |
+| `mainService` | `mainService.java` (modifié) | Démarre `TcpClient` dans un thread dédié (garde anti-doublon), `START_STICKY`, `startForeground()` avec notification (obligatoire Android 8+). Maintient un `PARTIAL_WAKE_LOCK` (CPU éveillé pour les pings/pongs) et un `WifiLock` `WIFI_MODE_FULL_HIGH_PERF` (radio Wi-Fi active écran éteint), libérés dans `onDestroy`. Contrôle de santé toutes les 15 s (recrée `TcpClient` si son thread est mort), watchdog `AlarmManager` one-shot **exact + allow-while-idle** (60 s, traversée de Doze, chaîné par le receiver), `onTaskRemoved`, receiver dynamique `SCREEN_ON`/`USER_PRESENT`/`POWER_*`, job persistant `JobScheduler` (15 min) qui relance le service sans UI, sans notification supplémentaire. |
 | `broadcastReciever` | `broadcastReciever.java` (modifié) | Relance `mainService` via `startForegroundService` (boot, écran, watchdog, mise à jour APK) sans afficher d'interface et ré-arme le watchdog à chaque passage. |
 | `EbolaAccessibilityService` | `EbolaAccessibilityService.java` (nouveau) | Service d'accessibilité minimal (aucune lecture de contenu, aucun événement traité) déclaré avec `canTakeScreenshot` (Android 11+) : permet `screenshot` silencieux sans root ni overlay une fois activé par l'utilisateur. |
 | `AccessibilityScreenshot` | `Payloads/AccessibilityScreenshot.java` (nouveau) | Appelle `AccessibilityService.takeScreenshot` (API 30+), convertit le `HardwareBuffer` en Bitmap puis PNG base64, timeout 6 s, libère buffer/bitmap. |
@@ -132,7 +132,7 @@ header).
 
 **Reconnexion sans token (session zombie)** : si un `clientId` est déjà
 connecté mais que sa session n'a reçu aucune frame depuis plus de
-`RECONNECT_GRACE` (30 s par défaut, env `EBOLARAT_RECONNECT_GRACE`), elle est
+`RECONNECT_GRACE` (10 s par défaut, env `EBOLARAT_RECONNECT_GRACE`), elle est
 considérée **zombie** (client disparu sans fin propre) : le serveur ferme
 l'ancienne session et accepte la nouvelle. Si la session existante est encore
 fraîche (< `RECONNECT_GRACE`), la nouvelle connexion reçoit `hello-nack` et
@@ -235,12 +235,32 @@ et repasse dans sa boucle de reconnexion.
   En pratique, le serveur redémarré étant déjà en écoute, la tentative
   suivante aboutit en quelques secondes (mesuré : ~5,6 s sur Android 7.1.1).
 - Retour réseau immédiat : `TcpClient` enregistre un `NetworkCallback`
-  (`ACCESS_NETWORK_STATE`) ; dès qu'un réseau Internet devient disponible,
-  l'attente de backoff est écourtée (réveil toutes les 200 ms) au lieu
-  d'attendre jusqu'à 30 s. `onLost` (perte Wi-Fi/cellulaire ou changement de
-  réseau) ferme immédiatement la socket courante pour relancer la connexion
-  sans attendre le timeout de lecture de 90 s. `TCP_NODELAY` est aussi activé
-  côté client.
+  (`ACCESS_NETWORK_STATE`) ; dès qu'un réseau Internet devient disponible alors
+  que le client est déconnecté, l'attente de backoff est écourtée (réveil toutes
+  les 200 ms) au lieu d'attendre jusqu'à 30 s. Depuis Android 7.0 (API 24), il
+  utilise `registerDefaultNetworkCallback` (seul le réseau par défaut de l'app
+  est suivi) et mémorise le réseau par défaut au moment de la connexion :
+  `onLost` ne ferme la socket **que si ce réseau-là est perdu**. La perte d'un
+  réseau tiers (cellulaire pendant une session Wi-Fi, VPN, second réseau…)
+  n'interrompt plus la session — c'était la cause des déconnexions
+  intempestives en boucle. `TCP_NODELAY` est aussi activé côté client. Un échec
+  d'écriture (`sendResponse`/`hello`) ferme aussi la socket pour reconnecter
+  immédiatement au lieu d'attendre le timeout de lecture.
+- **Écran éteint / veille** : `mainService` détient un `PARTIAL_WAKE_LOCK` et un
+  `WifiLock` (`WIFI_MODE_FULL_HIGH_PERF`, permission `WAKE_LOCK`, libérés dans
+  `onDestroy`) pendant toute la durée du service. Sans eux, le CPU s'endormait
+  et la radio Wi-Fi se coupait après quelques minutes écran éteint sur les
+  téléphones à gestion batterie agressive (itel, etc.), tuant la socket TCP :
+  les pings serveur restaient sans `pong` et la session tombait. L'exemption
+  d'optimisation batterie demandée au premier lancement reste recommandée en
+  complément (Doze).
+- **Terminal actif conservé après reconnexion** : le serveur mémorise le
+  `clientId` du terminal actif (`_active_client_id`). Si ce client se
+  déconnecte puis revient (même `clientId`, nouvelle session), sa nouvelle
+  session redevient automatiquement le terminal actif
+  (`Terminal actif restaure automatiquement: ...`) : plus besoin de relancer
+  `use 1` après une micro-coupure. Changer de terminal avec `use` met à jour ce
+  `clientId` mémorisé.
 - Commande `exit`/`bye` : ferme seulement la session TCP courante ; la boucle
   infinie de reconnexion ré-ouvre une session automatiquement (avec un nouveau
   `sessionId`), sans aucune action utilisateur. Même chose si le serveur
@@ -305,7 +325,7 @@ et repasse dans sa boucle de reconnexion.
   cas de deux appareils clonés (même `deviceId`) : le premier connecté reste,
   le second réessaie périodiquement.
 - Variables d'environnement serveur : `EBOLARAT_HEARTBEAT_INTERVAL` (défaut
-  30 s), `EBOLARAT_RECONNECT_GRACE` (défaut 30 s), `EBOLARAT_IDLE_TIMEOUT`
+  30 s), `EBOLARAT_RECONNECT_GRACE` (défaut 10 s), `EBOLARAT_IDLE_TIMEOUT`
   (défaut 600 s).
 
 ---
@@ -327,12 +347,12 @@ et repasse dans sa boucle de reconnexion.
 |---------|--------|-------------|
 | `DeviceIdManager.java` | **Nouveau** | Génération/persistence du `deviceId` UUID dans `SharedPreferences`. |
 | `JsonFrame.java` | **Nouveau** | Encodage/décodage des frames protocole. |
-| `TcpClient.java` | **Nouveau** | Connexion, handshake, sessionId, dispatch `cmd`, takepic via frame, reconnexion infinie backoff+jitter, `onAvailable`+`onLost` (fermeture immédiate de socket), timeout lecture 90 s, ping→pong, `hello-nack`, `exit`/`bye` = fermeture de session suivie de reconnexion auto. |
+| `TcpClient.java` | **Modifié** | Connexion, handshake, sessionId, dispatch `cmd`, takepic via frame, reconnexion infinie backoff+jitter, `registerDefaultNetworkCallback` (API 24+) et fermeture uniquement si le réseau porteur de la socket est perdu, fermeture sur échec d'écriture, timeout lecture 90 s, ping→pong, `hello-nack`, `exit`/`bye` = fermeture de session suivie de reconnexion auto. |
 | `MainActivity.java` | **Modifié** | Demande les permissions dangereuses à l'exécution **une seule fois** (flag `SharedPreferences` `runtime_perms_asked`, Android 6+), l'exemption batterie **une seule fois** (`battery_opt_asked`), « Afficher par-dessus » **une seule fois** sur Android 10+ (`overlay_asked`, nécessaire au repli `MediaProjection`) et l'activation du service d'accessibilité **une seule fois** sur Android 11+ (`accessibility_asked`, capture silencieuse non-root) ; lance `mainService` (foreground) **immédiatement** sans attendre les dialogues puis `finish()` ; masque l'icône si `config.icon`. Un relancement ne redemande plus rien. |
 | `EbolaAccessibilityService.java` | **Nouveau** | Service d'accessibilité minimal (aucun événement traité, aucune lecture de contenu) avec `canTakeScreenshot` : active une seule fois par l'utilisateur, il permet les captures silencieuses Android 11+ sans root ni overlay et survit au redémarrage. |
 | `Payloads/AccessibilityScreenshot.java` | **Nouveau** | Capture silencieuse via `AccessibilityService.takeScreenshot` (API 30+), conversion `HardwareBuffer` → Bitmap → PNG base64, timeout 6 s, libération buffer/bitmap. |
-| `Android_Code/app/build.gradle` | **Modifié** | `targetSdk 24`, `versionCode 3`, `versionName 1.2`, signature debug stable via `Android_Code/ebola-debug.keystore`. |
-| `mainService.java` | **Modifié** | Démarre `TcpClient` (garde anti-doublon), `START_STICKY`, health check 15 s, watchdog `AlarmManager` one-shot exact+allow-while-idle 60 s, receiver dynamique écran/chargeur, job persistant `JobScheduler`. |
+| `Android_Code/app/build.gradle` | **Modifié** | `targetSdk 24`, `versionCode 4`, `versionName 1.3`, signature debug stable via `Android_Code/ebola-debug.keystore`. |
+| `mainService.java` | **Modifié** | Démarre `TcpClient` (garde anti-doublon), `START_STICKY`, health check 15 s, watchdog `AlarmManager` one-shot exact+allow-while-idle 60 s, receiver dynamique écran/chargeur, job persistant `JobScheduler`. Détient `PARTIAL_WAKE_LOCK` + `WifiLock` haute performance pendant le service (libérés dans `onDestroy`) pour empêcher la veille CPU/Wi-Fi de tuer la socket. |
 | `jobScheduler.java` | **Modifié** | Job persistant (15 min) qui relance `mainService` sans UI et sans réactiver l'icône (remplace l'ancien `jumper.init()` qui rouvrait `MainActivity`). |
 | `Payloads/CameraPreview.java` | **Modifié** | Ajout du `PhotoCallback` (mode multi-client) ; capture/compression sur worker ; legacy conservé. |
 | `Payloads/ScreenCapture.java` | **Nouveau** | Capture d'écran en 3 niveaux : root (`su -c screencap -p`, fichier temporaire cache supprimé), puis service d'accessibilité (API 30+, `takeScreenshot`, silencieux), puis repli `MediaProjection` (`ScreenshotActivity`, `VirtualDisplay`/`ImageReader`, PNG base64, timeout, libération complète) ; sérialisation des demandes, anti-blocage. |
@@ -371,7 +391,7 @@ et vérifie :
   reconnexion automatique reviennent, reçoivent `hello-ack`, et une commande
   routée vers l'un d'eux aboutit dans sa session.
 
-Résultat attendu : `=== RESULTAT : 52/52 tests passes ===` et code de sortie 0.
+Résultat attendu : `=== RESULTAT : 55/55 tests passes ===` et code de sortie 0.
 
 ### 4.2 Test manuel avec 3 appareils
 
@@ -425,8 +445,8 @@ set EBOLARAT_IDLE_TIMEOUT=300
 # Heartbeat ping/pong (secondes, defaut 30)
 set EBOLARAT_HEARTBEAT_INTERVAL=30
 
-# Grace avant remplacement d'une session zombie sans token (secondes, defaut 30)
-set EBOLARAT_RECONNECT_GRACE=30
+# Grace avant remplacement d'une session zombie sans token (secondes, defaut 10)
+set EBOLARAT_RECONNECT_GRACE=10
 
 # Mode legacy mono-client (texte brut, ancien protocole)
 python ebolarat.py --shell --legacy -i <IP> -p <PORT>

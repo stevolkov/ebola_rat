@@ -98,6 +98,10 @@ public class TcpClient extends Thread {
     // [FIX] reveil de la boucle de reconnexion quand le reseau revient
     private volatile boolean wakeReconnect = false;
     private ConnectivityManager.NetworkCallback networkCallback = null;
+    // [FIX] reseau qui portait la socket au moment de la connexion : permet de
+    // ne fermer la socket que si CE reseau disparait (pas sur un evenement
+    // concernant un autre reseau, ex. cellulaire pendant une session Wi-Fi).
+    private volatile Network connectNetwork = null;
 
     // Dependances metier (instanciees une fois)
     private final functions functions;
@@ -179,27 +183,52 @@ public class TcpClient extends Thread {
             if (cm == null) {
                 return;
             }
-            NetworkRequest request = new NetworkRequest.Builder()
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .build();
             networkCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
-                    Log.d(TAG, "Reseau disponible -> reconnexion immediate si necessaire");
-                    wakeReconnect = true;
+                    // [FIX] ne jamais couper une session etablie lors d'un
+                    // changement de reseau par defaut : on ecourte seulement
+                    // l'attente de backoff si le client est deconnecte.
+                    if (!isConnected()) {
+                        Log.d(TAG, "Reseau disponible -> reconnexion immediate");
+                        wakeReconnect = true;
+                    }
                 }
 
                 @Override
                 public void onLost(Network network) {
-                    // [FIX] perte reseau (Wi-Fi/cellulaire coupe, changement de reseau) :
-                    // on ferme la socket courante pour ne pas attendre le timeout de
-                    // lecture de 90 s ; la boucle infinie relance immediatement la connexion.
-                    Log.d(TAG, "Reseau perdu -> fermeture socket pour reconnexion");
-                    wakeReconnect = true;
-                    closeQuietly();
+                    // [FIX] ne fermer la socket que si le reseau qui la portait
+                    // a disparu. Les pertes d'un autre reseau (cellulaire alors
+                    // que la session passe par le Wi-Fi, second reseau, VPN...)
+                    // provoquaient des deconnexions intempestives en boucle.
+                    Network bound = connectNetwork;
+                    boolean socketNetworkLost;
+                    if (bound != null) {
+                        socketNetworkLost = bound.equals(network);
+                    } else {
+                        socketNetworkLost = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                                && cm.getActiveNetwork() == null;
+                    }
+                    if (socketNetworkLost && isConnected()) {
+                        Log.d(TAG, "Reseau de la socket perdu -> reconnexion");
+                        wakeReconnect = true;
+                        closeQuietly();
+                    } else {
+                        Log.d(TAG, "Reseau tiers perdu : session conservee");
+                    }
                 }
             };
-            cm.registerNetworkCallback(request, networkCallback);
+            // [FIX] API 24+ : ne suivre que le reseau par defaut de l'app
+            // (registerNetworkCallback suivait tous les reseaux Internet et
+            // declenchait onLost pour des reseaux que la socket n'utilisait pas).
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                cm.registerDefaultNetworkCallback(networkCallback);
+            } else {
+                NetworkRequest request = new NetworkRequest.Builder()
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .build();
+                cm.registerNetworkCallback(request, networkCallback);
+            }
         } catch (Throwable t) {
             Log.w(TAG, "Surveillance reseau indisponible: " + t);
             networkCallback = null;
@@ -264,6 +293,19 @@ public class TcpClient extends Thread {
             Socket s = new Socket();
             // affectee tot pour que closeQuietly() ferme aussi en cas d'echec de connect
             socket = s;
+            // [FIX] memorise le reseau par defaut qui porte la socket (API 23+)
+            // pour ne pas la fermer sur onLost d'un reseau tiers.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                try {
+                    ConnectivityManager cm = (ConnectivityManager)
+                            context.getSystemService(Context.CONNECTIVITY_SERVICE);
+                    if (cm != null) {
+                        connectNetwork = cm.getActiveNetwork();
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "Reseau actif indetermine: " + t);
+                }
+            }
             s.connect(new InetSocketAddress(config.IP, Integer.parseInt(config.port)), CONNECT_TIMEOUT);
             // [FIX] timeout de lecture : si le serveur ne repond plus (ou plus de ping recu)
             // pendant READ_TIMEOUT_MS, la lecture echoue -> reconnexion automatique.
@@ -330,7 +372,9 @@ public class TcpClient extends Thread {
             totalStr += ",\"token\":\"" + config.TOKEN + "\"";
         }
         String helloPayload = totalStr + "}";
-        JsonFrame.sendText(out, deviceId, "", "hello", "command", helloPayload);
+        if (!JsonFrame.sendText(out, deviceId, "", "hello", "command", helloPayload)) {
+            throw new java.io.IOException("envoi hello impossible");
+        }
     }
 
     /* ------------------------------------------------------------------ */
@@ -740,9 +784,20 @@ public class TcpClient extends Thread {
             @Override
             public void run() {
                 try {
-                    JsonFrame.sendText(stream, deviceId, sid, action, "command", text);
+                    if (!JsonFrame.sendText(stream, deviceId, sid, action, "command", text)) {
+                        Log.e(TAG, "sendResponse error: ecriture frame impossible");
+                        // [FIX] une ecriture qui echoue signifie une socket morte :
+                        // on la ferme pour relancer immediatement la reconnexion
+                        // (au lieu d'attendre le timeout de lecture de 90 s).
+                        if (stream == out) {
+                            closeQuietly();
+                        }
+                    }
                 } catch (Exception e) {
                     Log.e(TAG, "sendResponse error", e);
+                    if (stream == out) {
+                        closeQuietly();
+                    }
                 }
             }
         });
@@ -761,17 +816,20 @@ public class TcpClient extends Thread {
         }
     }
 
-    private void closeQuietly() {
-        try {
-            if (out != null) out.close();
-        } catch (Exception ignored) {
-        }
-        try {
-            if (socket != null) socket.close();
-        } catch (Exception ignored) {
-        }
+    private synchronized void closeQuietly() {
+        OutputStream o = out;
+        Socket s = socket;
         out = null;
         socket = null;
+        connectNetwork = null;
+        try {
+            if (o != null) o.close();
+        } catch (Exception ignored) {
+        }
+        try {
+            if (s != null) s.close();
+        } catch (Exception ignored) {
+        }
     }
 
     // --- Acces statique pour compatibilite avec les anciens Payloads (legacy out) ---
