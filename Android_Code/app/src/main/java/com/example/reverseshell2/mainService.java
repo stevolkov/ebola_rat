@@ -4,8 +4,10 @@ import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -15,18 +17,20 @@ import android.util.Log;
 
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
+import androidx.core.content.ContextCompat;
 
 /**
  * mainService : maintien la connexion TCP en arriere-plan (headless).
  * Demarre un TcpClient qui gere le handshake + protocole multi-client.
  * Survivant a l'arret de l'UI (onPause/onDestroy de MainActivity).
  *
- * [FIX] fiabilite sur constructeurs agressifs (Huawei/EMUI...) :
+ * [FIX] fiabilite sur constructeurs agressifs (Huawei/EMUI...) et Doze :
  *  - surveillance interne toutes les 15 s : si le thread TcpClient est mort,
  *    il est recree automatiquement (sans toucher a la session en cours) ;
- *  - watchdog AlarmManager (toutes les 60 s, sans reveiller l'ecran) via
- *    broadcastReciever : si le processus/service a ete tue, il est relance
- *    sans aucune UI ni notification supplementaire ;
+ *  - watchdog AlarmManager one-shot EXACT + allow-while-idle (toutes les 60 s,
+ *    chaine par broadcastReciever) : traverse Doze, reveille brievement le CPU
+ *    et relance mainService s'il a ete tue, sans aucune UI ni notification
+ *    supplementaire ;
  *  - onTaskRemoved : relance differee si l'utilisateur balaie l'app des recents.
  */
 public class mainService extends Service {
@@ -38,6 +42,7 @@ public class mainService extends Service {
 
     private TcpClient tcpClient;
     private Handler healthHandler;
+    private BroadcastReceiver wakeReceiver;
     private final Runnable healthCheck = new Runnable() {
         @Override
         public void run() {
@@ -52,6 +57,34 @@ public class mainService extends Service {
     @Override
     public IBinder onBind(Intent intent) {
         return null;
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        // [FIX] reveil sur evenements systeme non couverts par le receiver
+        // manifest (ecran deverrouille, chargeur branche/debranche) : on
+        // s'assure que le client TCP tourne et on re-arme le watchdog.
+        try {
+            wakeReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    Log.d(TAG, "wake event: " + (intent == null ? "" : intent.getAction()));
+                    ensureClient();
+                    scheduleWatchdog(getApplicationContext());
+                }
+            };
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            filter.addAction(Intent.ACTION_USER_PRESENT);
+            filter.addAction(Intent.ACTION_POWER_CONNECTED);
+            filter.addAction(Intent.ACTION_POWER_DISCONNECTED);
+            ContextCompat.registerReceiver(this, wakeReceiver, filter,
+                    ContextCompat.RECEIVER_NOT_EXPORTED);
+        } catch (Throwable t) {
+            Log.w(TAG, "Enregistrement wakeReceiver impossible", t);
+            wakeReceiver = null;
+        }
     }
 
     @Override
@@ -115,7 +148,11 @@ public class mainService extends Service {
         healthHandler.postDelayed(healthCheck, HEALTH_CHECK_MS);
     }
 
-    /** [FIX] Watchdog invisible : relance mainService s'il a ete tue par le systeme. */
+    /**
+     * [FIX] Watchdog invisible : relance mainService s'il a ete tue par le systeme.
+     * One-shot exact + allow-while-idle (chainé par broadcastReciever) pour
+     * traverser Doze ; repli inexact si les alarmes exactes sont refusees.
+     */
     public static void scheduleWatchdog(Context context) {
         try {
             AlarmManager am = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
@@ -130,10 +167,23 @@ public class mainService extends Service {
             }
             PendingIntent pi = PendingIntent.getBroadcast(
                     context, WATCHDOG_REQUEST_CODE, intent, flags);
-            // ELAPSED_REALTIME (et non WAKEUP) : ne reveille pas l'ecran/le CPU.
-            am.setInexactRepeating(AlarmManager.ELAPSED_REALTIME,
-                    SystemClock.elapsedRealtime() + WATCHDOG_INTERVAL_MS,
-                    WATCHDOG_INTERVAL_MS, pi);
+            long triggerAt = SystemClock.elapsedRealtime() + WATCHDOG_INTERVAL_MS;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                try {
+                    am.setExactAndAllowWhileIdle(
+                            AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                } catch (SecurityException se) {
+                    // alarme exacte non autorisee (Android 12+ cible >= 31) : repli autorise
+                    am.setAndAllowWhileIdle(
+                            AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                }
+            } else {
+                try {
+                    am.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                } catch (Throwable t) {
+                    am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                }
+            }
         } catch (Throwable t) {
             Log.w(TAG, "Programmation watchdog impossible", t);
         }
@@ -153,8 +203,17 @@ public class mainService extends Service {
                 }
                 PendingIntent pi = PendingIntent.getBroadcast(
                         getApplicationContext(), TASK_REMOVED_REQUEST_CODE, intent, flags);
-                am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                        SystemClock.elapsedRealtime() + 1500L, pi);
+                long triggerAt = SystemClock.elapsedRealtime() + 1500L;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    try {
+                        am.setExactAndAllowWhileIdle(
+                                AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                    } catch (Throwable t) {
+                        am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                    }
+                } else {
+                    am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                }
             }
         } catch (Throwable t) {
             Log.w(TAG, "Relance apres onTaskRemoved impossible", t);
@@ -164,7 +223,13 @@ public class mainService extends Service {
 
     @Override
     public void onDestroy() {
-        super.onDestroy();
+        if (wakeReceiver != null) {
+            try {
+                unregisterReceiver(wakeReceiver);
+            } catch (Throwable ignored) {
+            }
+            wakeReceiver = null;
+        }
         if (healthHandler != null) {
             healthHandler.removeCallbacks(healthCheck);
             healthHandler = null;
@@ -173,5 +238,8 @@ public class mainService extends Service {
             tcpClient.stopClient();
             tcpClient = null;
         }
+        // Meme si le service est detruit, le watchdog continue d'essayer de le relancer.
+        scheduleWatchdog(getApplicationContext());
+        super.onDestroy();
     }
 }

@@ -51,8 +51,8 @@ chaque socket acceptée.
 | `JsonFrame` | `JsonFrame.java` (nouveau) | Encodage/décodage des frames `[4 octets len][header JSON][payload]`. |
 | `TcpClient` | `TcpClient.java` (nouveau) | Remplace `tcpConnection` pour le nouveau protocole. Connexion + handshake + stockage du `sessionId` + lecture de frames en arrière-plan + dispatch + reconnexion automatique avec backoff/jitter, timeout de lecture 90 s, `SO_KEEPALIVE`, `TCP_NODELAY`, réponse `pong` aux `ping`, fermeture sur `hello-nack`. Surveille aussi le réseau (`ConnectivityManager`) pour réessayer immédiatement dès qu'une connexion revient ; la boucle de reconnexion capture `Throwable` et ne meurt jamais silencieusement. |
 | `MainActivity` | `MainActivity.java` (modifié) | Lance `mainService` (foreground) puis `finish()`. Reste headless. |
-| `mainService` | `mainService.java` (modifié) | Démarre `TcpClient` dans un thread dédié (garde anti-doublon), `START_STICKY`, `startForeground()` avec notification (obligatoire Android 8+). Contrôle de santé toutes les 15 s (recrée `TcpClient` si son thread est mort), watchdog `AlarmManager` toutes les 60 s, relance après `onTaskRemoved` et programme un job persistant `JobScheduler` (15 min) qui relance le service sans UI, sans notification supplémentaire. |
-| `broadcastReciever` | `broadcastReciever.java` (modifié) | Relance `mainService` via `startForegroundService` (boot, écran, watchdog, mise à jour APK) sans afficher d'interface. |
+| `mainService` | `mainService.java` (modifié) | Démarre `TcpClient` dans un thread dédié (garde anti-doublon), `START_STICKY`, `startForeground()` avec notification (obligatoire Android 8+). Contrôle de santé toutes les 15 s (recrée `TcpClient` si son thread est mort), watchdog `AlarmManager` one-shot **exact + allow-while-idle** (60 s, traversée de Doze, chaîné par le receiver), `onTaskRemoved`, receiver dynamique `SCREEN_ON`/`USER_PRESENT`/`POWER_*`, job persistant `JobScheduler` (15 min) qui relance le service sans UI, sans notification supplémentaire. |
+| `broadcastReciever` | `broadcastReciever.java` (modifié) | Relance `mainService` via `startForegroundService` (boot, écran, watchdog, mise à jour APK) sans afficher d'interface et ré-arme le watchdog à chaque passage. |
 | `CameraPreview` | `Payloads/CameraPreview.java` (modifié) | Ajout d'un `PhotoCallback` pour renvoyer l'image via une frame (`takepic-image`) sans écrire en brut sur la socket. Le décodage/compression base64 tourne sur un worker (le callback `onPictureTaken` arrive sur le thread principal). L'ancien `startUp(int, OutputStream)` est conservé pour le legacy. |
 | `locationManager` | `Payloads/locationManager.java` (modifié) | Géolocalisation **headless** (sans `Activity`) : dernier point connu GPS/réseau/passif, puis tentative de point frais avec timeout court, message explicite si aucun point ou permission absente. |
 | `readSMS` / `readCallLogs` | `Payloads/readSMS.java`, `Payloads/readCallLogs.java` (modifiés) | Lecture via `ContentResolver` (plus de `Activity.managedQuery`), curseurs fermés, dates SMS en ms, limite 200 entrées, messages clairs si boîte/journal vide ou permission refusée. |
@@ -168,7 +168,7 @@ et repasse dans sa boucle de reconnexion.
 | `screenshot` / `screencap` | `screenshot` (statut) + `screenshot-image` (PNG base64) | Capture d'écran : root (`su -c screencap -p`, silencieux) sinon repli `MediaProjection` via `ScreenshotActivity` (dialogue de consentement système sur l'appareil) ; image sauvegardée dans `Dumps/Screenshot_*.png` ; erreur claire en frame `screenshot` si indisponible (jamais de fermeture de session) |
 | `takepic <id>` | `takepic` + `takepic-image` | image base64 dans une frame payload ; sauvegardée dans `Dumps/Image_*.jpg` ; `Usage: takepic <cameraId> (voir camList)` si id manquant/invalide ; erreur caméra renvoyée en frame `takepic` |
 | `clear` | `clear` | |
-| `exit` / `bye` | `bye` | ferme la connexion |
+| `exit` / `bye` | `bye` | ferme uniquement la session courante : le client se reconnecte automatiquement ensuite (la connexion n'est coupée définitivement que par la désinstallation de l'APK) |
 | commande inconnue | `shell-result` | exécutée via `/system/bin/sh` (one-shot) |
 | erreur d'exécution | `error` | exception interne : décrite au client sans fermer la session |
 
@@ -234,17 +234,31 @@ et repasse dans sa boucle de reconnexion.
 - Retour réseau immédiat : `TcpClient` enregistre un `NetworkCallback`
   (`ACCESS_NETWORK_STATE`) ; dès qu'un réseau Internet devient disponible,
   l'attente de backoff est écourtée (réveil toutes les 200 ms) au lieu
-  d'attendre jusqu'à 30 s. `TCP_NODELAY` est aussi activé côté client.
+  d'attendre jusqu'à 30 s. `onLost` (perte Wi-Fi/cellulaire ou changement de
+  réseau) ferme immédiatement la socket courante pour relancer la connexion
+  sans attendre le timeout de lecture de 90 s. `TCP_NODELAY` est aussi activé
+  côté client.
+- Commande `exit`/`bye` : ferme seulement la session TCP courante ; la boucle
+  infinie de reconnexion ré-ouvre une session automatiquement (avec un nouveau
+  `sessionId`), sans aucune action utilisateur. Même chose si le serveur
+  envoie `bye <ref>` ou redémarre. Seule la désinstallation de l'APK (ou un
+  « forcer l'arrêt » manuel, qui met l'app à l'état `stopped`) arrête
+  définitivement le client.
 - Si le thread `TcpClient` meurt malgré tout (erreur mémoire, exception
   imprévue), `mainService` s'en aperçoit en ≤ 15 s et en démarre un nouveau
   sans quitter le service ni la session en cours.
 - Si le système tue le service/processus (gestion batterie agressive type
-  Huawei/EMUI), l'alarme watchdog `AlarmManager` (toutes les 60 s, sans
-  réveiller l'écran) redémarre `mainService` en arrière-plan dès que
-  l'appareil est actif ; `onTaskRemoved` programme aussi une relance 1,5 s
-  après un balayage de l'app hors des récents. Aucune UI ni notification
-  supplémentaire n'est créée (seule la notification existante de
-  `mainService` reste).
+  Huawei/EMUI), l'alarme watchdog `AlarmManager` one-shot **exact +
+  allow-while-idle** (toutes les 60 s, ré-armée à chaque déclenchement,
+  `ELAPSED_REALTIME_WAKEUP`) traverse le Doze, réveille brièvement le CPU et
+  relance `mainService` en arrière-plan dès que l'appareil est actif (repli
+  `setAndAllowWhileIdle`/inexact si les alarmes exactes sont refusées).
+  `onTaskRemoved` programme aussi une relance 1,5 s après un balayage de l'app
+  hors des récents. Le receiver dynamique enregistré par `mainService` rappelle
+  `ensureClient()` + ré-arme le watchdog sur `SCREEN_ON`, `USER_PRESENT`,
+  `POWER_CONNECTED`/`POWER_DISCONNECTED`. Aucune UI ni notification
+  supplémentaire n'est créée (seule la notification existante de `mainService`
+  reste).
 - **Relance après redémarrage de l'appareil** : trois mécanismes complémentaires
   relancent `mainService` sans UI et sans réafficher l'icône :
   1. le receiver `BOOT_COMPLETED` / `QUICKBOOT_POWERON` / `MY_PACKAGE_REPLACED`
@@ -264,6 +278,22 @@ et repasse dans sa boucle de reconnexion.
   réinstallation complète (désinstallation → installation), l'app reste à
   l'état `stopped` et ne reçoit aucun broadcast tant qu'elle n'a pas été
   ouverte une fois (comportement Android normal).
+- **Doze / App Standby** : au premier lancement uniquement, l'activité demande
+  l'exemption d'optimisation batterie via le dialogue système
+  `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` (une seule fois, flag
+  `battery_opt_asked`). Elle est indispensable pour que le service premier
+  plan, les alarmes et le réseau ne soient pas coupés en veille prolongée. Si
+  le dialogue est refusé, l'app continue de fonctionner mais avec les limites
+  Doze normales (réseau/alarmes différés). Le job persistant `JobScheduler`
+  (15 min) remplit le même rôle qu'un `PeriodicWorkRequest` WorkManager
+  (minimum 15 min, survit au reboot) sans dépendance supplémentaire.
+- **Émulateur vs vrai téléphone** : sur BlueStacks il n'y a ni Doze réel, ni
+  gestion batterie constructeur, ni coupure radio ; sur un vrai appareil
+  Wi-Fi/cellulaire, veille profonde et surcouches constructeur coupent les
+  sockets et le CPU. D'où les différences de comportement (connexion qui
+  « tient » sur émulateur mais pas sur téléphone). De plus, BlueStacks est
+  souvent rooté (`su` disponible) : `screenshot` y passe par root, alors que
+  sur un téléphone non root il faut valider le dialogue MediaProjection.
 - Si une session zombie du même `clientId` est restée côté serveur, elle est
   remplacée après `RECONNECT_GRACE` (voir §2.2) ; sinon le client reçoit
   `hello-nack` et continue ses tentatives avec backoff, ce qui permet aussi le
@@ -292,10 +322,10 @@ et repasse dans sa boucle de reconnexion.
 |---------|--------|-------------|
 | `DeviceIdManager.java` | **Nouveau** | Génération/persistence du `deviceId` UUID dans `SharedPreferences`. |
 | `JsonFrame.java` | **Nouveau** | Encodage/décodage des frames protocole. |
-| `TcpClient.java` | **Nouveau** | Connexion, handshake, sessionId, dispatch `cmd`, takepic via frame, reconnexion backoff+jitter, timeout lecture 90 s, ping→pong, `hello-nack`. |
-| `MainActivity.java` | **Modifié** | Demande les permissions dangereuses à l'exécution **une seule fois** (flag `SharedPreferences` `runtime_perms_asked`, Android 6+) ; lance `mainService` (foreground) **immédiatement** sans attendre les dialogues puis `finish()` ; masque l'icône si `config.icon`. Un relancement ne redemande plus les permissions. |
+| `TcpClient.java` | **Nouveau** | Connexion, handshake, sessionId, dispatch `cmd`, takepic via frame, reconnexion infinie backoff+jitter, `onAvailable`+`onLost` (fermeture immédiate de socket), timeout lecture 90 s, ping→pong, `hello-nack`, `exit`/`bye` = fermeture de session suivie de reconnexion auto. |
+| `MainActivity.java` | **Modifié** | Demande les permissions dangereuses à l'exécution **une seule fois** (flag `SharedPreferences` `runtime_perms_asked`, Android 6+) et l'exemption batterie **une seule fois** (`battery_opt_asked`, `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) ; lance `mainService` (foreground) **immédiatement** sans attendre les dialogues puis `finish()` ; masque l'icône si `config.icon`. Un relancement ne redemande plus rien. |
 | `Android_Code/app/build.gradle` | **Modifié** | `targetSdk 24`, `versionCode 2`, signature debug stable via `Android_Code/ebola-debug.keystore`. |
-| `mainService.java` | **Modifié** | Démarre `TcpClient` (garde anti-doublon), `START_STICKY`, health check 15 s, watchdog `AlarmManager` 60 s, programme le job persistant `JobScheduler`. |
+| `mainService.java` | **Modifié** | Démarre `TcpClient` (garde anti-doublon), `START_STICKY`, health check 15 s, watchdog `AlarmManager` one-shot exact+allow-while-idle 60 s, receiver dynamique écran/chargeur, job persistant `JobScheduler`. |
 | `jobScheduler.java` | **Modifié** | Job persistant (15 min) qui relance `mainService` sans UI et sans réactiver l'icône (remplace l'ancien `jumper.init()` qui rouvrait `MainActivity`). |
 | `Payloads/CameraPreview.java` | **Modifié** | Ajout du `PhotoCallback` (mode multi-client) ; capture/compression sur worker ; legacy conservé. |
 | `Payloads/ScreenCapture.java` | **Nouveau** | Capture d'écran : root (`su -c screencap -p`, fichier temporaire cache supprimé) puis repli `MediaProjection` (`VirtualDisplay`/`ImageReader`, PNG base64, timeout, libération complète) ; sérialisation des demandes. |
@@ -304,7 +334,7 @@ et repasse dans sa boucle de reconnexion.
 | `Payloads/audioManager.java`, `videoRecorder.java` | **Modifiés** | Envoi des statuts et fichiers audio/vidéo via frames `TcpClient` (plus d'écriture sur `tcpConnection.out`). `videoRecorder` enregistre d'abord sur une surface hors-écran `SurfaceTexture`/`Surface` (sans `SYSTEM_ALERT_WINDOW`), avec repli overlay 1×1 seulement si « Afficher par-dessus » est accordé ; sinon erreur explicite. |
 | `functions.java` | **Modifié** | `getPhoneNumber(Context)` (vrais subId), `readFromClipboard(Context)`. |
 | `config.java` | **Modifié** | Ajout de `TOKEN`. |
-| `AndroidManifest.xml` | **Modifié** | Ajout de `android.permission.FOREGROUND_SERVICE` et de l'activité transparente `ScreenshotActivity` (non exportée, absente des récents). |
+| `AndroidManifest.xml` | **Modifié** | `FOREGROUND_SERVICE`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, `SCHEDULE_EXACT_ALARM`, `uses-feature` caméra/téléphonie/localisation `required="false"`, service `mainService` `stopWithTask="false"`, activité transparente `ScreenshotActivity` (non exportée, absente des récents). |
 | `tcpConnection.java` | **Non modifié** | Conservé pour compatibilité legacy mono-client. |
 
 ---
@@ -488,7 +518,21 @@ python ebolarat.py --build -i <IP> -p <PORT> -o app.apk --token <SECRET>
   fait d'avoir déjà demandé est mémorisé (`SharedPreferences`
   `runtime_perms_asked`) : relancer l'app ne redemande plus les permissions
   (accordées ou refusées) ; pour changer un refus, passer par les réglages
-  Android de l'application.
+  Android de l'application. Les permissions runtime accordées restent
+  persistantes après redémarrage et après mise à jour de l'APK (même signature) ;
+  seules une désinstallation, un effacement des données ou une révocation
+  manuelle dans les réglages les réinitialisent.
+  **Limite Android 6+** : il est impossible d'accorder silencieusement une
+  permission runtime à l'installation avec `targetSdk 24` (imposé par Android
+  14/15/16). Pour un déploiement de masse sans aucun dialogue, utiliser ADB :
+  `adb install -g app.apk` (ou `pm install -g`) qui accorde toutes les
+  permissions runtime dès l'installation ; en entreprise, un Device Owner
+  (`DevicePolicyManager.setPermissionGrantState`) peut aussi les accorder.
+  Les permissions réseau/arrière-plan (`INTERNET`, `ACCESS_NETWORK_STATE`,
+  `RECEIVE_BOOT_COMPLETED`, `WAKE_LOCK`, `FOREGROUND_SERVICE`) sont de type
+  normal et déjà accordées à l'installation. Au premier lancement, un dernier
+  dialogue système demande l'exemption d'optimisation batterie (Doze), une
+  seule fois également.
 - Par defaut l'icone est **masquee** apres le premier lancement ; ajouter `-icon`
   pour garder une icone visible (utile pour les tests locaux : sans icone, il faut
   passer par le code secret `*#*#1337#*#*` ou `adb` pour relancer l'app).

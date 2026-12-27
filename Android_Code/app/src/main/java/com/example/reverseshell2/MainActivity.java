@@ -10,9 +10,11 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
+import android.provider.Settings;
 import android.util.Log;
 
 import java.util.ArrayList;
@@ -27,8 +29,10 @@ public class MainActivity extends AppCompatActivity {
     private PowerManager.WakeLock mWakeLock = null;
 
     private static final int REQ_PERMISSIONS = 101;
+    private static final int REQ_BATTERY = 102;
     private static final String PREFS_NAME = "ebola_prefs";
     private static final String KEY_PERMS_ASKED = "runtime_perms_asked";
+    private static final String KEY_BATTERY_ASKED = "battery_opt_asked";
     private boolean serviceStarted = false;
     private boolean finishedAfterStart = false;
 
@@ -87,7 +91,7 @@ public class MainActivity extends AppCompatActivity {
                 }
             }
         }
-        finishAfterStart();
+        maybeAskBatteryOptimization();
     }
 
     @Override
@@ -95,8 +99,43 @@ public class MainActivity extends AppCompatActivity {
                                            int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_PERMISSIONS) {
+            maybeAskBatteryOptimization();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_BATTERY) {
             finishAfterStart();
         }
+    }
+
+    /**
+     * [FIX] demande UNE SEULE FOIS (au premier lancement) l'exemption
+     * d'optimisation batterie (Doze / App Standby), indispensable pour que la
+     * connexion survive a la veille sur Android 6+. Les lancements suivants ne
+     * redemandent rien.
+     */
+    private void maybeAskBatteryOptimization() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+                if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())
+                        && !prefs.getBoolean(KEY_BATTERY_ASKED, false)) {
+                    prefs.edit().putBoolean(KEY_BATTERY_ASKED, true).apply();
+                    Intent intent = new Intent(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:" + getPackageName()));
+                    startActivityForResult(intent, REQ_BATTERY);
+                    return;
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "Demande exemption batterie impossible", t);
+            }
+        }
+        finishAfterStart();
     }
 
     /** Lance mainService (foreground) une seule fois. */

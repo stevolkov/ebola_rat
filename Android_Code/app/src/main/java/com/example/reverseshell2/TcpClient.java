@@ -188,6 +188,16 @@ public class TcpClient extends Thread {
                     Log.d(TAG, "Reseau disponible -> reconnexion immediate si necessaire");
                     wakeReconnect = true;
                 }
+
+                @Override
+                public void onLost(Network network) {
+                    // [FIX] perte reseau (Wi-Fi/cellulaire coupe, changement de reseau) :
+                    // on ferme la socket courante pour ne pas attendre le timeout de
+                    // lecture de 90 s ; la boucle infinie relance immediatement la connexion.
+                    Log.d(TAG, "Reseau perdu -> fermeture socket pour reconnexion");
+                    wakeReconnect = true;
+                    closeQuietly();
+                }
             };
             cm.registerNetworkCallback(request, networkCallback);
         } catch (Throwable t) {
@@ -578,7 +588,11 @@ public class TcpClient extends Thread {
                     Thread.sleep(150);
                 } catch (InterruptedException ignored) {
                 }
-                stopClient();
+                // [FIX] seule la desinstallation doit couper definitivement la
+                // connexion : on ferme uniquement la session courante, la boucle
+                // de reconnexion infinie se reconnecte automatiquement.
+                wakeReconnect = true;
+                closeQuietly();
                 break;
 
             default:
