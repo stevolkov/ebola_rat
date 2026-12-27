@@ -71,6 +71,7 @@ public class mainService extends Service {
     public void onCreate() {
         super.onCreate();
         bumpServiceDiag("svc_creates");
+        TcpClient.trace(this, "svc_create");
         acquireConnectivityLocks();
         // [FIX] reveil sur evenements systeme non couverts par le receiver
         // manifest (ecran deverrouille, chargeur branche/debranche) : on
@@ -80,6 +81,7 @@ public class mainService extends Service {
                 @Override
                 public void onReceive(Context context, Intent intent) {
                     Log.d(TAG, "wake event: " + (intent == null ? "" : intent.getAction()));
+                    TcpClient.trace(mainService.this, "wake");
                     ensureClient();
                     scheduleWatchdog(getApplicationContext());
                 }
@@ -117,8 +119,10 @@ public class mainService extends Service {
                     .setSilent(true)
                     .build();
             startForeground(1337, notification);
+            TcpClient.trace(this, "fg_ok");
         } catch (Exception e) {
             Log.e(TAG, "startForeground error", e);
+            TcpClient.trace(this, "fg_err");
         }
 
         ensureClient();
@@ -217,10 +221,15 @@ public class mainService extends Service {
         TcpClient.serviceLocks = locksSummary();
     }
 
-    /** [FIX] garde anti-doublon + recree le client si son thread est mort. */
+    /** [FIX] garde anti-doublon + recree le client si son thread est mort ou fige. */
     private void ensureClient() {
         if (tcpClient != null && tcpClient.isAlive()) {
-            return;
+            // [DIAG v6] thread vivant mais aucune tentative depuis > 60 s sans
+            // socket ouverte : on le remplace (auto-guerison anti-blocage).
+            if (!tcpClient.isStalled(60000L)) {
+                return;
+            }
+            TcpClient.trace(this, "stall_reset");
         }
         if (tcpClient != null) {
             try {
@@ -284,8 +293,16 @@ public class mainService extends Service {
     }
 
     @Override
+    public void onTrimMemory(int level) {
+        // [DIAG v6] trace des pressions memoire / sortie d'UI (TRIM_MEMORY_UI_HIDDEN=20).
+        TcpClient.trace(this, "trim" + level);
+        super.onTrimMemory(level);
+    }
+
+    @Override
     public void onTaskRemoved(Intent rootIntent) {
         // [FIX] si l'application est balayee des recents, relance differee du service.
+        TcpClient.trace(this, "task_removed");
         try {
             AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
             if (am != null) {
@@ -318,6 +335,7 @@ public class mainService extends Service {
     @Override
     public void onDestroy() {
         bumpServiceDiag("svc_destroys");
+        TcpClient.trace(this, "svc_destroy");
         if (wakeReceiver != null) {
             try {
                 unregisterReceiver(wakeReceiver);

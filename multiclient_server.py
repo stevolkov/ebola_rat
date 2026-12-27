@@ -492,7 +492,7 @@ class ClientSession:
         # diagnostiquer les deconnexions sans logcat sur le telephone.
         diag = body.get("diag")
         if diag:
-            self.diag = str(diag)[:240]
+            self.diag = str(diag)[:800]
             with _PRINT_LOCK:
                 print(stdOutput("info") +
                       f"Diag clientId={client_id} : {self.diag}")

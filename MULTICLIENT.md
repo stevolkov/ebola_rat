@@ -254,6 +254,20 @@ quelques secondes.
   serveur) sans `logcat`, à partir du simple journal du serveur. Un processus
   tué net par le système se reconnaît à `lastClose=aucun` et/ou
   `svc=` qui augmente.
+- **Diagnostic étendu (v6)** : le `diag` contient aussi `pid=` (PID du
+  processus), `imp=` (importance du processus au moment du hello :
+  `125` = service de premier plan, `300` = service simple, `400` = processus
+  mis en cache donc **gelable/abordable par le système**), et `trace=`
+  (12 derniers événements horodatés : `act_create`, `act_finish`,
+  `act_destroy`, `svc_create`, `fg_ok`/`fg_err`, `tcp_start`, `connect`,
+  `hello`, `ack`, `net_avail`, `net_lost_cur`, `net_lost_other`, `net_losing`,
+  `close:<raison>`, `trim<level>`, `wake`, `task_removed`, `stop_client`,
+  `stall_reset`…). Cela permet de voir précisément ce qui précède une coupure
+  (`Software_caused_connection_abort` = socket interrompue côté téléphone, p. ex.
+  gel du processus ou politique constructeur) et si le processus a été
+  recréé (`pid`/`svc`). En complément, `mainService` recrée automatiquement
+  `TcpClient` si son thread est vivant mais bloqué (`isStalled`, > 60 s sans
+  tentative et sans socket).
 - Si le serveur redémarre (même port/IP), les clients reviennent donc
   automatiquement en au plus ~30 s + jitter, sans intervention. Chaque
   reconnexion crée une nouvelle session côté serveur (nouveau `sessionId`).

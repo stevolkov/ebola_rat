@@ -58,6 +58,7 @@ public class MainActivity extends AppCompatActivity {
         overridePendingTransition(0, 0);
         context = getApplicationContext();
         Log.d(TAG, config.IP + "\t" + config.port);
+        TcpClient.trace(this, "act_create");
 
         // [FIX] demarre mainService tout de suite : la connexion ne depend plus
         // de la reponse aux dialogues de permissions.
@@ -126,6 +127,7 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         finishedAfterStart = true;
+        TcpClient.trace(this, "act_finish");
         startServiceNow();
         if (config.icon) {
             try {
@@ -140,6 +142,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        TcpClient.trace(this, "act_destroy");
         // Si l'activite est fermee sans reponse (bouton retour...), le service
         // demarre quand meme pour ne pas laisser l'app inactive.
         if (!serviceStarted) {

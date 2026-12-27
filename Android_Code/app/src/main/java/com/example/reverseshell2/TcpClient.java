@@ -1,6 +1,7 @@
 package com.example.reverseshell2;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -95,6 +96,8 @@ public class TcpClient extends Thread {
     // [DIAG] true si le dernier essai s'est vu refuser par hello-nack (doublon
     // cote serveur) : on reessaie vite au lieu d'allonger le backoff.
     private volatile boolean nackSeen = false;
+    // [DIAG v6] derniere activite de la boucle de reconnexion (anti-blocage).
+    private volatile long lastLoopMs = 0L;
 
     private final Context context;
     private final Activity activity;
@@ -157,11 +160,14 @@ public class TcpClient extends Thread {
     public void run() {
         running = true;
         int attempt = 0;
+        trace(context, "tcp_start");
         registerNetworkWatcher();
         try {
             while (running) {
                 closeReason = "";
+                lastLoopMs = System.currentTimeMillis();
                 try {
+                    trace(context, "connect");
                     connectAndLoop();
                 } catch (Throwable e) {
                     // [FIX] Throwable (pas seulement Exception) : le thread de reconnexion
@@ -185,6 +191,7 @@ public class TcpClient extends Thread {
                 if (handshakeDone || nackSeen) {
                     attempt = 0;
                 }
+                lastLoopMs = System.currentTimeMillis();
                 if (running) {
                     attempt++;
                     sleepBeforeReconnect(attempt);
@@ -213,7 +220,10 @@ public class TcpClient extends Thread {
                     // l'attente de backoff si le client est deconnecte.
                     if (!isConnected()) {
                         Log.d(TAG, "Reseau disponible -> reconnexion immediate");
+                        trace(context, "net_avail");
                         wakeReconnect = true;
+                    } else {
+                        trace(context, "net_avail");
                     }
                 }
 
@@ -233,12 +243,24 @@ public class TcpClient extends Thread {
                     }
                     if (socketNetworkLost && isConnected()) {
                         Log.d(TAG, "Reseau de la socket perdu -> reconnexion");
+                        trace(context, "net_lost_cur");
                         markClose("reseau_perdu");
                         wakeReconnect = true;
                         closeQuietly();
                     } else {
                         Log.d(TAG, "Reseau tiers perdu : session conservee");
+                        trace(context, "net_lost_other");
                     }
+                }
+
+                @Override
+                public void onLosing(Network network, int maxMsToLive) {
+                    trace(context, "net_losing");
+                }
+
+                @Override
+                public void onUnavailable() {
+                    trace(context, "net_unavail");
                 }
             };
             // [FIX] API 24+ : ne suivre que le reseau par defaut de l'app
@@ -297,11 +319,20 @@ public class TcpClient extends Thread {
     }
 
     public void stopClient() {
+        trace(context, "stop_client");
         running = false;
         shellMode = false;
         markClose("stop_client");
         wakeReconnect = true;
         closeQuietly();
+    }
+
+    /** [DIAG v6] vrai si la boucle de reconnexion semble figee (thread vivant mais
+     *  aucune tentative depuis maxAgeMs et aucune socket ouverte). */
+    public boolean isStalled(long maxAgeMs) {
+        long t = lastLoopMs;
+        return running && !isConnected() && t > 0L
+                && (System.currentTimeMillis() - t) > maxAgeMs;
     }
 
     /* ------------------------------------------------------------------ */
@@ -409,6 +440,7 @@ public class TcpClient extends Thread {
         if (!JsonFrame.sendText(out, deviceId, "", "hello", "command", helloPayload)) {
             throw new java.io.IOException("envoi hello impossible");
         }
+        trace(context, "hello");
     }
 
     /* ------------------------------------------------------------------ */
@@ -430,6 +462,8 @@ public class TcpClient extends Thread {
             // [FIX] handshake confirme : reinitialise le backoff de reconnexion
             handshakeDone = true;
             wakeReconnect = false;
+            lastLoopMs = System.currentTimeMillis();
+            trace(context, "ack");
             Log.d(TAG, "hello-ack recu, sessionId=" + sessionId);
             return;
         }
@@ -863,6 +897,102 @@ public class TcpClient extends Thread {
         if (closeReason == null || closeReason.isEmpty()) {
             closeReason = (reason == null || reason.isEmpty()) ? "inconnu" : reason;
             Log.d(TAG, "Fermeture session: " + closeReason);
+            trace(context, "close:" + shortTag(closeReason));
+        }
+    }
+
+    /** [DIAG v6] trace circulaire persistante (12 derniers evenements) :
+     *  ajoute "horodatage|tag" dans SharedPreferences. */
+    public static synchronized void trace(Context ctx, String tag) {
+        if (ctx == null || tag == null || tag.isEmpty()) {
+            return;
+        }
+        try {
+            SharedPreferences p = ctx.getApplicationContext()
+                    .getSharedPreferences(DIAG_PREFS, Context.MODE_PRIVATE);
+            String old = p.getString("trace", "");
+            StringBuilder sb = new StringBuilder(old == null ? "" : old);
+            if (sb.length() > 0) {
+                sb.append('\n');
+            }
+            sb.append(System.currentTimeMillis()).append('|').append(shortTag(tag));
+            String[] lines = sb.toString().split("\n");
+            int start = Math.max(0, lines.length - 12);
+            StringBuilder kept = new StringBuilder();
+            for (int i = start; i < lines.length; i++) {
+                if (kept.length() > 0) {
+                    kept.append('\n');
+                }
+                kept.append(lines[i]);
+            }
+            p.edit().putString("trace", kept.toString()).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Tronque un tag de trace (sans espaces ni caracteres speciaux). */
+    private static String shortTag(String s) {
+        if (s == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(Math.min(s.length(), 44));
+        for (int i = 0; i < s.length() && sb.length() < 44; i++) {
+            char c = s.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+                sb.append(c);
+            } else if (c == ':' || c == ' ') {
+                sb.append('_');
+            }
+        }
+        return sb.toString();
+    }
+
+    /** [DIAG v6] importance actuelle du processus (125=service premier plan). */
+    private static String processImportance(Context ctx) {
+        try {
+            ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) {
+                return "?";
+            }
+            ActivityManager.RunningAppProcessInfo info = new ActivityManager.RunningAppProcessInfo();
+            ActivityManager.getMyMemoryState(info);
+            return String.valueOf(info.importance);
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    /** [DIAG v6] trace compactee : tag@-Xs,tag@-Xs,... (du plus ancien au plus recent). */
+    private static String compactTrace(SharedPreferences p) {
+        try {
+            String raw = p.getString("trace", "");
+            if (raw == null || raw.isEmpty()) {
+                return "vide";
+            }
+            long now = System.currentTimeMillis();
+            String[] lines = raw.split("\n");
+            StringBuilder sb = new StringBuilder();
+            for (String line : lines) {
+                int sep = line.indexOf('|');
+                if (sep <= 0) {
+                    continue;
+                }
+                long ts;
+                try {
+                    ts = Long.parseLong(line.substring(0, sep));
+                } catch (NumberFormatException nfe) {
+                    continue;
+                }
+                long age = Math.max(0L, (now - ts) / 1000L);
+                if (sb.length() > 0) {
+                    sb.append(',');
+                }
+                sb.append(line.substring(sep + 1)).append("@-").append(age).append('s');
+            }
+            return sb.length() == 0 ? "vide" : sb.toString();
+        } catch (Throwable t) {
+            return "err";
         }
     }
 
@@ -877,7 +1007,8 @@ public class TcpClient extends Thread {
         }
     }
 
-    /** Resume envoye dans le hello : derniere coupure, verrous, cycles du service. */
+    /** Resume envoye dans le hello : derniere coupure, verrous, cycles du service,
+     *  importance du processus et trace des derniers evenements. */
     private String buildDiag() {
         try {
             SharedPreferences p = context.getSharedPreferences(DIAG_PREFS, Context.MODE_PRIVATE);
@@ -887,7 +1018,10 @@ public class TcpClient extends Thread {
             int creates = p.getInt("svc_creates", 0);
             int destroys = p.getInt("svc_destroys", 0);
             return "lastClose=" + lc + " age=" + age + "s locks=" + serviceLocks
-                    + " svc=" + creates + "/" + destroys;
+                    + " svc=" + creates + "/" + destroys
+                    + " pid=" + android.os.Process.myPid()
+                    + " imp=" + processImportance(context)
+                    + " trace=" + compactTrace(p);
         } catch (Throwable t) {
             return "diag_indisponible";
         }
@@ -898,8 +1032,8 @@ public class TcpClient extends Thread {
         if (s == null) {
             return "";
         }
-        StringBuilder sb = new StringBuilder(Math.min(s.length(), 160));
-        for (int i = 0; i < s.length() && sb.length() < 160; i++) {
+        StringBuilder sb = new StringBuilder(Math.min(s.length(), 720));
+        for (int i = 0; i < s.length() && sb.length() < 720; i++) {
             char c = s.charAt(i);
             if (c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t') {
                 sb.append(' ');
