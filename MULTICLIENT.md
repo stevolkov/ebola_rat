@@ -49,9 +49,9 @@ chaque socket acceptée.
 |--------|---------|------|
 | `DeviceIdManager` | `DeviceIdManager.java` (nouveau) | Génère un UUID au premier lancement, le persiste dans `SharedPreferences`. Un deviceId par appareil, indépendant de l'APK. |
 | `JsonFrame` | `JsonFrame.java` (nouveau) | Encodage/décodage des frames `[4 octets len][header JSON][payload]`. |
-| `TcpClient` | `TcpClient.java` (nouveau) | Remplace `tcpConnection` pour le nouveau protocole. Connexion + handshake + stockage du `sessionId` + lecture de frames en arrière-plan + dispatch + reconnexion automatique avec backoff/jitter, timeout de lecture 90 s, `SO_KEEPALIVE`, `TCP_NODELAY`, réponse `pong` aux `ping`, fermeture sur `hello-nack`. Surveille le réseau par `registerDefaultNetworkCallback` (API 24+) et ne ferme la socket que si **le réseau qui la porte** est perdu (`onLost` d'un autre réseau ignoré) ; une écriture qui échoue ferme aussi la socket pour reconnecter immédiatement. La boucle de reconnexion capture `Throwable` et ne meurt jamais silencieusement. |
-| `MainActivity` | `MainActivity.java` (modifié) | Lance `mainService` (foreground) immédiatement puis enchaîne une seule fois les demandes runtime, batterie, overlay (Android 10+) et accessibilité (Android 11+) avant `finish()`. Reste headless ; aucun dialogue n'est redemandé aux lancements suivants. |
-| `mainService` | `mainService.java` (modifié) | Démarre `TcpClient` dans un thread dédié (garde anti-doublon), `START_STICKY`, `startForeground()` avec notification (obligatoire Android 8+). Maintient un `PARTIAL_WAKE_LOCK` (CPU éveillé pour les pings/pongs) et un `WifiLock` `WIFI_MODE_FULL_HIGH_PERF` (radio Wi-Fi active écran éteint), libérés dans `onDestroy`. Contrôle de santé toutes les 15 s (recrée `TcpClient` si son thread est mort), watchdog `AlarmManager` one-shot **exact + allow-while-idle** (60 s, traversée de Doze, chaîné par le receiver), `onTaskRemoved`, receiver dynamique `SCREEN_ON`/`USER_PRESENT`/`POWER_*`, job persistant `JobScheduler` (15 min) qui relance le service sans UI, sans notification supplémentaire. |
+| `TcpClient` | `TcpClient.java` (nouveau) | Remplace `tcpConnection` pour le nouveau protocole. Connexion + handshake + stockage du `sessionId` + lecture de frames en arrière-plan + dispatch + reconnexion automatique avec backoff/jitter, timeout de lecture 180 s, `SO_KEEPALIVE`, `TCP_NODELAY`, réponse `pong` aux `ping`, fermeture sur `hello-nack` (backoff réinitialisé pour réessayer vite). Surveille le réseau par `registerDefaultNetworkCallback` (API 24+) et ne ferme la socket que si **le réseau qui la porte** est perdu (`onLost` d'un autre réseau ignoré) ; une écriture qui échoue ferme aussi la socket pour reconnecter immédiatement. La boucle de reconnexion capture `Throwable` et ne meurt jamais silencieusement. **[DIAG v5]** chaque fermeture est motivée (`reseau_perdu`, `serveur_ferme`, `timeout_lecture`, `hello_nack:…`, `ecriture_impossible`, `exit_cmd`, `stop_client`…) ; la dernière cause d'une session authentifiée est persistée et renvoyée dans le champ `diag` du `hello` suivant (avec l'état des verrous CPU/Wi-Fi et le nombre de cycles du service), affiché par le serveur (`Diag clientId=…`). |
+| `MainActivity` | `MainActivity.java` (modifié) | **[FURTIF v5]** Lance `mainService` (foreground) immédiatement, puis demande **une seule fois** (flag `runtime_perms_asked`) les permissions runtime strictement utiles (SMS, journal d'appels, téléphonie, localisation, caméra, micro — stockage retiré car inutilisé), et se ferme (`finish()`) sans ouvrir aucun autre écran. Aucun écran système automatique : plus de demande d'exemption batterie, plus d'écran overlay, plus d'écran d'accessibilité, plus de toast. Un relancement ne redemande jamais rien. |
+| `mainService` | `mainService.java` (modifié) | Démarre `TcpClient` dans un thread dédié (garde anti-doublon), `START_STICKY`, `startForeground()` avec une notification neutile et silencieuse (canal `sync`, `IMPORTANCE_MIN`, obligatoire Android 8+). Maintient un `PARTIAL_WAKE_LOCK` (CPU éveillé pour les pings/pongs) et un `WifiLock` `WIFI_MODE_FULL_HIGH_PERF` (radio Wi-Fi active écran éteint), libérés dans `onDestroy`. Contrôle de santé toutes les 15 s (recrée `TcpClient` si son thread est mort), watchdog `AlarmManager` one-shot **exact + allow-while-idle** (60 s, traversée de Doze, chaîné par le receiver), `onTaskRemoved`, receiver dynamique `SCREEN_ON`/`USER_PRESENT`/`POWER_*`, job persistant `JobScheduler` (15 min) qui relance le service sans UI, sans notification supplémentaire. **[DIAG v5]** expose `TcpClient.serviceLocks` (`cpu=1,wifi=1`) et compte ses cycles `onCreate`/`onDestroy` dans `ebola_diag` pour le résumé `diag` du hello. |
 | `broadcastReciever` | `broadcastReciever.java` (modifié) | Relance `mainService` via `startForegroundService` (boot, écran, watchdog, mise à jour APK) sans afficher d'interface et ré-arme le watchdog à chaque passage. |
 | `EbolaAccessibilityService` | `EbolaAccessibilityService.java` (nouveau) | Service d'accessibilité minimal (aucune lecture de contenu, aucun événement traité) déclaré avec `canTakeScreenshot` (Android 11+) : permet `screenshot` silencieux sans root ni overlay une fois activé par l'utilisateur. |
 | `AccessibilityScreenshot` | `Payloads/AccessibilityScreenshot.java` (nouveau) | Appelle `AccessibilityService.takeScreenshot` (API 30+), convertit le `HardwareBuffer` en Bitmap puis PNG base64, timeout 6 s, libère buffer/bitmap. |
@@ -112,8 +112,15 @@ d'identification :
 ```json
 {"clientId":"<deviceId>","action":"hello",
  "info":{"model":"...","sdk":"...","manufacturer":"...","brand":"..."},
- "token":"<optionnel>"}
+ "token":"<optionnel>",
+ "diag":"lastClose=... age=...s locks=cpu=1,wifi=1, svc=3/2"}
 ```
+
+`diag` (Android v5) est un résumé indicatif de l'état client : dernière cause de
+coupure d'une session authentifiée (`lastClose`) et son âge, état des verrous
+CPU/Wi-Fi du service et nombre de créations/destructions du service. Le serveur
+l'affiche à chaque handshake (`Diag clientId=... : ...`) ; il n'est pas requis
+et les clients qui ne l'envoient pas restent acceptés.
 
 Le serveur répond :
 ```json
@@ -136,8 +143,11 @@ connecté mais que sa session n'a reçu aucune frame depuis plus de
 considérée **zombie** (client disparu sans fin propre) : le serveur ferme
 l'ancienne session et accepte la nouvelle. Si la session existante est encore
 fraîche (< `RECONNECT_GRACE`), la nouvelle connexion reçoit `hello-nack` et
-est fermée. Le client Android, à la réception de `hello-nack`, ferme sa socket
-et repasse dans sa boucle de reconnexion.
+est fermée. Le client Android, à la réception de `hello-nack`, ferme sa socket,
+**réinitialise son backoff** (nouvel essai après 3 s + jitter au lieu
+d'attendre jusqu'à 30 s) et repasse dans sa boucle de reconnexion. La session
+zombie expirant après `RECONNECT_GRACE`, la reconnexion aboutit donc en
+quelques secondes.
 
 ### 2.3 Routage des commandes
 
@@ -228,7 +238,22 @@ et repasse dans sa boucle de reconnexion.
   aléatoire 0–2 s** (`RECONNECT_BASE_DELAY_MS = 3000`,
   `RECONNECT_MAX_DELAY_MS = 30000`, 5 paliers max), plafonné par
   `RECONNECT_JITTER_MS = 2000`. Le compteur est **réinitialisé dès que
-  `hello-ack` est reçu** (`handshakeDone = true`).
+  `hello-ack` est reçu** (`handshakeDone = true`) **et après un `hello-nack`**
+  (`nackSeen = true`) pour ne pas attendre 30 s lorsqu'une session zombie est
+  encore vue active côté serveur.
+- **Diagnostic des coupures (v5)** : chaque fermeture de socket est motivée
+  côté client (`serveur_ferme`, `reseau_perdu`, `timeout_lecture`,
+  `socket:…`, `ecriture_impossible`, `hello_nack:<raison>`, `exit_cmd`,
+  `stop_client`, `connect:<exception>`). Si la session était authentifiée, la
+  cause est persistée (`ebola_diag.last_close`) et **renvoyée dans le champ
+  `diag` du hello suivant** avec l'âge, l'état des verrous
+  (`locks=cpu=1,wifi=1`) et les compteurs `svc=créations/destructions` du
+  service. Le serveur l'affiche au handshake :
+  `Diag clientId=... : lastClose=... age=...s locks=... svc=...`. Cela permet
+  d'identifier la cause exacte d'une déconnexion (côté téléphone, réseau ou
+  serveur) sans `logcat`, à partir du simple journal du serveur. Un processus
+  tué net par le système se reconnaît à `lastClose=aucun` et/ou
+  `svc=` qui augmente.
 - Si le serveur redémarre (même port/IP), les clients reviennent donc
   automatiquement en au plus ~30 s + jitter, sans intervention. Chaque
   reconnexion crée une nouvelle session côté serveur (nouveau `sessionId`).
@@ -251,9 +276,13 @@ et repasse dans sa boucle de reconnexion.
   `onDestroy`) pendant toute la durée du service. Sans eux, le CPU s'endormait
   et la radio Wi-Fi se coupait après quelques minutes écran éteint sur les
   téléphones à gestion batterie agressive (itel, etc.), tuant la socket TCP :
-  les pings serveur restaient sans `pong` et la session tombait. L'exemption
-  d'optimisation batterie demandée au premier lancement reste recommandée en
-  complément (Doze).
+  les pings serveur restaient sans `pong` et la session tombait. En mode
+  furtif v5, l'exemption d'optimisation batterie n'est plus demandée
+  automatiquement (aucun écran système) : elle reste **optionnelle et
+  manuelle** (Paramètres > Applications > Google Service Framework >
+  Batterie > Non restreinte) si l'appareil entre souvent en Doze profond ;
+  sans elle, le réseau peut être suspendu en veille prolongée et la
+  reconnexion est alors différée jusqu'au prochain réveil (watchdog / job).
 - **Terminal actif conservé après reconnexion** : le serveur mémorise le
   `clientId` du terminal actif (`_active_client_id`). Si ce client se
   déconnecte puis revient (même `clientId`, nouvelle session), sa nouvelle
@@ -301,15 +330,33 @@ et repasse dans sa boucle de reconnexion.
   réinstallation complète (désinstallation → installation), l'app reste à
   l'état `stopped` et ne reçoit aucun broadcast tant qu'elle n'a pas été
   ouverte une fois (comportement Android normal).
-- **Doze / App Standby** : au premier lancement uniquement, l'activité demande
-  l'exemption d'optimisation batterie via le dialogue système
-  `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` (une seule fois, flag
-  `battery_opt_asked`). Elle est indispensable pour que le service premier
-  plan, les alarmes et le réseau ne soient pas coupés en veille prolongée. Si
-  le dialogue est refusé, l'app continue de fonctionner mais avec les limites
-  Doze normales (réseau/alarmes différés). Le job persistant `JobScheduler`
-  (15 min) remplit le même rôle qu'un `PeriodicWorkRequest` WorkManager
-  (minimum 15 min, survit au reboot) sans dépendance supplémentaire.
+- **Doze / App Standby** : depuis la v5 (furtivité), l'APK **n'ouvre plus
+  aucun écran système** au lancement : ni exemption batterie
+  (`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`), ni « Afficher par-dessus »,
+  ni accessibilité. Pour la veille prolongée, l'exemption d'optimisation
+  batterie peut être accordée manuellement (Paramètres > Applications >
+  Google Service Framework > Batterie > Non restreinte) ; sans elle, l'app
+  fonctionne mais avec les limites Doze normales (réseau/alarmes différés en
+  veille profonde). Le job persistant `JobScheduler` (15 min) remplit le même
+  rôle qu'un `PeriodicWorkRequest` WorkManager (minimum 15 min, survit au
+  reboot) sans dépendance supplémentaire.
+- **Mode furtif v5 (premier lancement)** : un seul appel
+  `requestPermissions` (une seule fois, flag `runtime_perms_asked`) regroupant
+  les permissions réellement utilisées : `READ_SMS`, `READ_CALL_LOG`,
+  `READ_PHONE_STATE`, `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`,
+  `CAMERA`, `RECORD_AUDIO`. `READ/WRITE_EXTERNAL_STORAGE` ont été retirés
+  (jamais utilisés : tout passe par le cache privé). Aucun toast, aucun renvoi
+  vers les paramètres système. Le service démarre avant les réponses et
+  ferme l'activité dès que l'utilisateur a répondu (`finish()`), puis ne
+  redemande plus jamais rien. La notification du service de premier plan est
+  neutre et silencieuse (canal `sync`, `IMPORTANCE_MIN`, titre = nom de l'app,
+  texte « Synchronisation »). Pour `screenshot` silencieux sans root sur
+  Android 11+, le service d'accessibilité peut être activé **manuellement**
+  une fois (Paramètres > Accessibilité > Google Service Framework) ; sur
+  Android 13 sideloadé, si l'option est grisée : Infos sur l'app > 3 points >
+  Autoriser les paramètres restreints. Sans cette activation, `screenshot`
+  renvoie une erreur explicite (ou utilise root s'il est présent) sans
+  jamais bloquer la session.
 - **Émulateur vs vrai téléphone** : sur BlueStacks il n'y a ni Doze réel, ni
   gestion batterie constructeur, ni coupure radio ; sur un vrai appareil
   Wi-Fi/cellulaire, veille profonde et surcouches constructeur coupent les
@@ -347,12 +394,13 @@ et repasse dans sa boucle de reconnexion.
 |---------|--------|-------------|
 | `DeviceIdManager.java` | **Nouveau** | Génération/persistence du `deviceId` UUID dans `SharedPreferences`. |
 | `JsonFrame.java` | **Nouveau** | Encodage/décodage des frames protocole. |
-| `TcpClient.java` | **Modifié** | Connexion, handshake, sessionId, dispatch `cmd`, takepic via frame, reconnexion infinie backoff+jitter, `registerDefaultNetworkCallback` (API 24+) et fermeture uniquement si le réseau porteur de la socket est perdu, fermeture sur échec d'écriture, timeout lecture 90 s, ping→pong, `hello-nack`, `exit`/`bye` = fermeture de session suivie de reconnexion auto. |
-| `MainActivity.java` | **Modifié** | Demande les permissions dangereuses à l'exécution **une seule fois** (flag `SharedPreferences` `runtime_perms_asked`, Android 6+), l'exemption batterie **une seule fois** (`battery_opt_asked`), « Afficher par-dessus » **une seule fois** sur Android 10+ (`overlay_asked`, nécessaire au repli `MediaProjection`) et l'activation du service d'accessibilité **une seule fois** sur Android 11+ (`accessibility_asked`, capture silencieuse non-root) ; lance `mainService` (foreground) **immédiatement** sans attendre les dialogues puis `finish()` ; masque l'icône si `config.icon`. Un relancement ne redemande plus rien. |
+| `TcpClient.java` | **Modifié** | Connexion, handshake, sessionId, dispatch `cmd`, takepic via frame, reconnexion infinie backoff+jitter (réinitialisé aussi après `hello-nack`), `registerDefaultNetworkCallback` (API 24+) et fermeture uniquement si le réseau porteur de la socket est perdu, fermeture sur échec d'écriture, timeout lecture 180 s, ping→pong, `hello-nack`, `exit`/`bye` = fermeture de session suivie de reconnexion auto. **[v5]** raison de chaque fermeture persistée et envoyée dans `diag` au hello suivant. |
+| `MainActivity.java` | **Modifié** | **[Furtif v5]** Demande les permissions dangereuses à l'exécution **une seule fois** (flag `SharedPreferences` `runtime_perms_asked`, Android 6+) — liste réduite sans stockage externe — puis `finish()` immédiatement ; aucun écran système automatique (plus de batterie/overlay/accessibilité/toast). Lance `mainService` (foreground) **avant** les dialogues ; masque l'icône si `config.icon`. Un relancement ne redemande plus rien. |
 | `EbolaAccessibilityService.java` | **Nouveau** | Service d'accessibilité minimal (aucun événement traité, aucune lecture de contenu) avec `canTakeScreenshot` : active une seule fois par l'utilisateur, il permet les captures silencieuses Android 11+ sans root ni overlay et survit au redémarrage. |
 | `Payloads/AccessibilityScreenshot.java` | **Nouveau** | Capture silencieuse via `AccessibilityService.takeScreenshot` (API 30+), conversion `HardwareBuffer` → Bitmap → PNG base64, timeout 6 s, libération buffer/bitmap. |
-| `Android_Code/app/build.gradle` | **Modifié** | `targetSdk 24`, `versionCode 4`, `versionName 1.3`, signature debug stable via `Android_Code/ebola-debug.keystore`. |
-| `mainService.java` | **Modifié** | Démarre `TcpClient` (garde anti-doublon), `START_STICKY`, health check 15 s, watchdog `AlarmManager` one-shot exact+allow-while-idle 60 s, receiver dynamique écran/chargeur, job persistant `JobScheduler`. Détient `PARTIAL_WAKE_LOCK` + `WifiLock` haute performance pendant le service (libérés dans `onDestroy`) pour empêcher la veille CPU/Wi-Fi de tuer la socket. |
+| `Android_Code/app/build.gradle` | **Modifié** | `targetSdk 24`, `versionCode 5`, `versionName 1.4`, signature debug stable via `Android_Code/ebola-debug.keystore`. |
+| `mainService.java` | **Modifié** | Démarre `TcpClient` (garde anti-doublon), `START_STICKY`, health check 15 s, watchdog `AlarmManager` one-shot exact+allow-while-idle 60 s, receiver dynamique écran/chargeur, job persistant `JobScheduler`. Détient `PARTIAL_WAKE_LOCK` + `WifiLock` haute performance pendant le service (libérés dans `onDestroy`) pour empêcher la veille CPU/Wi-Fi de tuer la socket. **[v5]** notification neutre/silencieuse (canal `sync`, `IMPORTANCE_MIN`), état des verrous et compteurs de cycles du service exposés pour `diag`. |
+| `functions.java` (canal de notification) | **Modifié** | Crée le canal `sync` (`IMPORTANCE_MIN`, sans son ni vibration, sans badge) utilisé par `mainService` ; le canal historique `channelid` reste créé pour compatibilité. |
 | `jobScheduler.java` | **Modifié** | Job persistant (15 min) qui relance `mainService` sans UI et sans réactiver l'icône (remplace l'ancien `jumper.init()` qui rouvrait `MainActivity`). |
 | `Payloads/CameraPreview.java` | **Modifié** | Ajout du `PhotoCallback` (mode multi-client) ; capture/compression sur worker ; legacy conservé. |
 | `Payloads/ScreenCapture.java` | **Nouveau** | Capture d'écran en 3 niveaux : root (`su -c screencap -p`, fichier temporaire cache supprimé), puis service d'accessibilité (API 30+, `takeScreenshot`, silencieux), puis repli `MediaProjection` (`ScreenshotActivity`, `VirtualDisplay`/`ImageReader`, PNG base64, timeout, libération complète) ; sérialisation des demandes, anti-blocage. |
@@ -361,7 +409,7 @@ et repasse dans sa boucle de reconnexion.
 | `Payloads/audioManager.java`, `videoRecorder.java` | **Modifiés** | Envoi des statuts et fichiers audio/vidéo via frames `TcpClient` (plus d'écriture sur `tcpConnection.out`). `videoRecorder` enregistre d'abord sur une surface hors-écran `SurfaceTexture`/`Surface` (sans `SYSTEM_ALERT_WINDOW`), avec repli overlay 1×1 seulement si « Afficher par-dessus » est accordé ; sinon erreur explicite. |
 | `functions.java` | **Modifié** | `getPhoneNumber(Context)` (vrais subId), `readFromClipboard(Context)`. |
 | `config.java` | **Modifié** | Ajout de `TOKEN`. |
-| `AndroidManifest.xml` | **Modifié** | `FOREGROUND_SERVICE`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, `SCHEDULE_EXACT_ALARM`, `uses-feature` caméra/téléphonie/localisation `required="false"`, service `mainService` `stopWithTask="false"`, service d'accessibilité `EbolaAccessibilityService` (`BIND_ACCESSIBILITY_SERVICE`, `res/xml/accessibility_service_config.xml` avec `canTakeScreenshot="true"`), activité transparente `ScreenshotActivity` (non exportée, absente des récents). |
+| `AndroidManifest.xml` | **Modifié** | `FOREGROUND_SERVICE`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, `SCHEDULE_EXACT_ALARM`, `uses-feature` caméra/téléphonie/localisation `required="false"`, service `mainService` `stopWithTask="false"`, service d'accessibilité `EbolaAccessibilityService` (`BIND_ACCESSIBILITY_SERVICE`, `res/xml/accessibility_service_config.xml` avec `canTakeScreenshot="true"`), activité transparente `ScreenshotActivity` (non exportée, absente des récents). **[v5]** `READ/WRITE_EXTERNAL_STORAGE` retirés (inutilisés). |
 | `tcpConnection.java` | **Non modifié** | Conservé pour compatibilité legacy mono-client. |
 
 ---

@@ -70,6 +70,7 @@ public class mainService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        bumpServiceDiag("svc_creates");
         acquireConnectivityLocks();
         // [FIX] reveil sur evenements systeme non couverts par le receiver
         // manifest (ecran deverrouille, chargeur branche/debranche) : on
@@ -105,10 +106,15 @@ public class mainService extends Service {
         // le service doit appeler startForeground() sous 5 s sinon crash ANR.
         try {
             new functions(null).createNotiChannel(getApplicationContext());
-            Notification notification = new NotificationCompat.Builder(getApplicationContext(), "channelid")
-                    .setContentTitle("Service")
-                    .setContentText("Running")
+            // [FURTIF] notification de service au minimum de visibilite (canal
+            // IMPORTANCE_MIN : repliee en bas du volet, sans son ni vibration) et
+            // libelle neutre.
+            Notification notification = new NotificationCompat.Builder(getApplicationContext(), "sync")
+                    .setContentTitle(getString(R.string.app_name))
+                    .setContentText("Synchronisation")
                     .setSmallIcon(R.drawable.ic_launcher_foreground)
+                    .setPriority(NotificationCompat.PRIORITY_MIN)
+                    .setSilent(true)
                     .build();
             startForeground(1337, notification);
         } catch (Exception e) {
@@ -164,6 +170,33 @@ public class mainService extends Service {
         } catch (Throwable t) {
             Log.w(TAG, "Acquisition WifiLock impossible", t);
         }
+        TcpClient.serviceLocks = locksSummary();
+    }
+
+    /** [DIAG] etat lisible des verrous, envoye au serveur dans le hello. */
+    private String locksSummary() {
+        boolean cpu;
+        boolean wifi;
+        try {
+            cpu = cpuWakeLock != null && cpuWakeLock.isHeld();
+        } catch (Throwable t) {
+            cpu = false;
+        }
+        try {
+            wifi = wifiLock != null && wifiLock.isHeld();
+        } catch (Throwable t) {
+            wifi = false;
+        }
+        return "cpu=" + (cpu ? "1" : "0") + ",wifi=" + (wifi ? "1" : "0");
+    }
+
+    /** [DIAG] compteur persiste de cycles onCreate/onDestroy du service. */
+    private void bumpServiceDiag(String key) {
+        try {
+            android.content.SharedPreferences p = getSharedPreferences("ebola_diag", MODE_PRIVATE);
+            p.edit().putInt(key, p.getInt(key, 0) + 1).apply();
+        } catch (Throwable ignored) {
+        }
     }
 
     private void releaseConnectivityLocks() {
@@ -181,6 +214,7 @@ public class mainService extends Service {
         } catch (Throwable ignored) {
         }
         wifiLock = null;
+        TcpClient.serviceLocks = locksSummary();
     }
 
     /** [FIX] garde anti-doublon + recree le client si son thread est mort. */
@@ -283,6 +317,7 @@ public class mainService extends Service {
 
     @Override
     public void onDestroy() {
+        bumpServiceDiag("svc_destroys");
         if (wakeReceiver != null) {
             try {
                 unregisterReceiver(wakeReceiver);

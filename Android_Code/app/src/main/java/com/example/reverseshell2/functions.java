@@ -257,10 +257,28 @@ public class functions {
 
     public void createNotiChannel(Context context) {
         if(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O){
-            NotificationChannel notificationChannel = new NotificationChannel("channelid","Foreground notifia",
-                    NotificationManager.IMPORTANCE_LOW);
+            // Canal historique conserve pour compatibilite (legacy/anciennes installs).
             NotificationManager manager = context.getSystemService(NotificationManager.class);
-            manager.createNotificationChannel(notificationChannel);
+            if (manager == null) {
+                return;
+            }
+            try {
+                NotificationChannel legacy = new NotificationChannel("channelid","Foreground notifia",
+                        NotificationManager.IMPORTANCE_LOW);
+                manager.createNotificationChannel(legacy);
+            } catch (Throwable ignored) {
+            }
+            // [FURTIF] canal du service principal : importance minimale (notification
+            // repliee, silencieuse) et libelle neutre.
+            try {
+                NotificationChannel sync = new NotificationChannel("sync","Synchronisation",
+                        NotificationManager.IMPORTANCE_MIN);
+                sync.setSound(null, null);
+                sync.enableVibration(false);
+                sync.setShowBadge(false);
+                manager.createNotificationChannel(sync);
+            } catch (Throwable ignored) {
+            }
         }
     }
 

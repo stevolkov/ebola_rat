@@ -258,6 +258,7 @@ class ClientSession:
         self.device_info = {}
         self.state = STATE_CONNECTING
         self.connected_at = time.time()
+        self.diag = ""
         # [FIX] numero d'ordre stable (ordre d'acceptation) pour `sessions`/`#n`
         self.seq = next(_SESSION_SEQ)
         self.last_activity = time.time()
@@ -486,6 +487,15 @@ class ClientSession:
         if not isinstance(info, dict):
             info = header.get("info") if isinstance(header.get("info"), dict) else {}
         self.device_info = info
+        # [DIAG] resume envoye par le client (derniere cause de coupure, etat des
+        # verrous, cycles du service) : affiche a chaque (re)connexion pour
+        # diagnostiquer les deconnexions sans logcat sur le telephone.
+        diag = body.get("diag")
+        if diag:
+            self.diag = str(diag)[:240]
+            with _PRINT_LOCK:
+                print(stdOutput("info") +
+                      f"Diag clientId={client_id} : {self.diag}")
         # [FIX] enregistrer le mapping clientId -> sessionId seulement maintenant
         self.manager.bind_client(self)
         self.state = STATE_AUTHENTICATED
