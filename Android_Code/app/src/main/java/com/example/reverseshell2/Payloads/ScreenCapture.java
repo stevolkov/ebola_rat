@@ -13,6 +13,7 @@ import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.util.Log;
@@ -25,7 +26,6 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Capture d'ecran de l'appareil, compatible protocole multi-client.
@@ -37,20 +37,44 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *     affiche le dialogue de consentement systeme, capture une image unique via
  *     VirtualDisplay/ImageReader puis se ferme. Le resultat est renvoye en
  *     base64 (PNG) via callback, jamais ecrit dans le stockage partage.
+ *
+ * [FIX] L'etat "capture en cours" ne peut plus rester bloque :
+ *  - duree maximale totale (TOTAL_TIMEOUT_MS) : un essai oublie est solde et
+ *    libere automatiquement (le lease est aussi verifie a chaque demande) ;
+ *  - si l'activite de consentement n'a pas demarre (ecran de consentement
+ *    impossible a afficher / activite bloquee), erreur explicite apres
+ *    ACTIVITY_START_CHECK_MS au lieu de rester "en cours" indefiniment ;
+ *  - chaque essai a un identifiant : un resultat tardif d'un ancien essai est
+ *    ignore et ne peut ni ecraser une nouvelle capture ni appeler deux fois
+ *    le callback.
  */
 public class ScreenCapture {
+    public static final String EXTRA_ATTEMPT_ID =
+            "com.example.reverseshell2.SCREENSHOT_ATTEMPT";
     private static final String TAG = "ScreenCapture";
-    private static final long ROOT_TIMEOUT_MS = 8000L;
+    private static final long ROOT_TIMEOUT_MS = 4000L;
     private static final long PROJECTION_TIMEOUT_MS = 5000L;
+    // Delai laisse a ScreenshotActivity pour demarrer apres startActivity.
+    private static final long ACTIVITY_START_CHECK_MS = 4000L;
+    // Duree max d'une capture complete (root max ~12 s + consentement 60 s + marge).
+    // Garantit que l'etat "en cours" ne reste jamais bloque.
+    private static final long TOTAL_TIMEOUT_MS = 90000L;
 
     public interface Callback {
         /** base64 PNG en cas de succes, sinon error decrit la cause. */
         void onResult(String base64, String error);
     }
 
-    private static final AtomicBoolean BUSY = new AtomicBoolean(false);
-    private static final Object PENDING_LOCK = new Object();
-    private static volatile Callback pendingCallback = null;
+    private static final Object LOCK = new Object();
+    private static long nextAttemptId = 0L;
+    private static long activeAttemptId = 0L;
+    private static Callback activeCallback = null;
+    private static long activeSinceMs = 0L;
+    private static boolean consentActivityStarted = false;
+
+    private static Handler mainHandler() {
+        return new Handler(Looper.getMainLooper());
+    }
 
     /**
      * Lance une capture d'ecran asynchrone. Le callback est toujours appele
@@ -60,11 +84,61 @@ public class ScreenCapture {
         if (context == null || callback == null) {
             return;
         }
-        if (!BUSY.compareAndSet(false, true)) {
-            callback.onResult(null, "capture deja en cours");
+        final Context app = context.getApplicationContext() != null
+                ? context.getApplicationContext() : context;
+
+        final long attemptId;
+        Callback staleCallback = null;
+        String busyMessage = null;
+        long now = SystemClock.elapsedRealtime();
+        synchronized (LOCK) {
+            if (activeAttemptId != 0L) {
+                long elapsed = now - activeSinceMs;
+                if (elapsed < TOTAL_TIMEOUT_MS) {
+                    long remainSec = Math.max(1L,
+                            (TOTAL_TIMEOUT_MS - elapsed + 999L) / 1000L);
+                    busyMessage = "capture deja en cours (" + remainSec + "s restantes"
+                            + (consentActivityStarted
+                            ? ", repondez au dialogue sur l'appareil" : "")
+                            + ")";
+                } else {
+                    // Essai precedent bloque au-dela du delai max : on le solde.
+                    staleCallback = activeCallback;
+                    activeAttemptId = 0L;
+                    activeCallback = null;
+                    consentActivityStarted = false;
+                }
+            }
+            if (busyMessage == null) {
+                attemptId = ++nextAttemptId;
+                activeAttemptId = attemptId;
+                activeCallback = callback;
+                activeSinceMs = now;
+                consentActivityStarted = false;
+            } else {
+                attemptId = 0L;
+            }
+        }
+        if (busyMessage != null) {
+            callback.onResult(null, busyMessage);
             return;
         }
-        final Context app = context.getApplicationContext();
+        if (staleCallback != null) {
+            try {
+                staleCallback.onResult(null, "delai capture expire");
+            } catch (Throwable ignored) {
+            }
+        }
+
+        final Handler handler = mainHandler();
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                finish(attemptId, null,
+                        "delai capture expire (consentement non accorde ?)");
+            }
+        }, TOTAL_TIMEOUT_MS);
+
         Thread worker = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -75,33 +149,48 @@ public class ScreenCapture {
                     Log.w(TAG, "capture root indisponible: " + t);
                 }
                 if (b64 != null && !b64.isEmpty()) {
-                    BUSY.set(false);
-                    callback.onResult(b64, null);
+                    finish(attemptId, b64, null);
                     return;
                 }
                 // Repli non-root : consentement systeme via une activite transparente.
-                new Handler(Looper.getMainLooper()).post(new Runnable() {
+                handler.post(new Runnable() {
                     @Override
                     public void run() {
+                        if (!isActive(attemptId)) {
+                            return;
+                        }
                         try {
-                            synchronized (PENDING_LOCK) {
-                                pendingCallback = callback;
-                            }
                             Intent i = new Intent(app, ScreenshotActivity.class);
                             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                                     | Intent.FLAG_ACTIVITY_NO_ANIMATION
                                     | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS);
+                            i.putExtra(EXTRA_ATTEMPT_ID, attemptId);
                             app.startActivity(i);
                         } catch (Throwable t) {
                             Log.w(TAG, "lancement consentement impossible: " + t);
-                            synchronized (PENDING_LOCK) {
-                                pendingCallback = null;
-                            }
-                            BUSY.set(false);
-                            callback.onResult(null,
-                                    "capture impossible (appareil non root et consentement inaccessible: "
-                                            + t.getMessage() + ")");
+                            finish(attemptId, null,
+                                    "capture impossible (appareil non root et consentement "
+                                            + "inaccessible: " + t.getMessage() + ")");
+                            return;
                         }
+                        // Verifie que l'activite a bien demarre : sinon on renvoie
+                        // une erreur claire au lieu de laisser la capture "en cours".
+                        handler.postDelayed(new Runnable() {
+                            @Override
+                            public void run() {
+                                boolean started;
+                                synchronized (LOCK) {
+                                    started = activeAttemptId == attemptId
+                                            && consentActivityStarted;
+                                }
+                                if (!started) {
+                                    finish(attemptId, null,
+                                            "dialogue de consentement impossible a afficher "
+                                                    + "(autorisez 'Afficher par-dessus les autres "
+                                                    + "applications' pour l'app puis reessayez)");
+                                }
+                            }
+                        }, ACTIVITY_START_CHECK_MS);
                     }
                 });
             }
@@ -110,14 +199,38 @@ public class ScreenCapture {
         worker.start();
     }
 
-    /** Appele par ScreenshotActivity quand le repli MediaProjection se termine. */
-    public static void completeFromActivity(String base64, String error) {
-        Callback cb;
-        synchronized (PENDING_LOCK) {
-            cb = pendingCallback;
-            pendingCallback = null;
+    /** Appele par ScreenshotActivity des sa creation pour confirmer le demarrage. */
+    public static void markActivityStarted(long attemptId) {
+        synchronized (LOCK) {
+            if (attemptId != 0L && attemptId == activeAttemptId) {
+                consentActivityStarted = true;
+            }
         }
-        BUSY.set(false);
+    }
+
+    /** Appele par ScreenshotActivity quand le repli MediaProjection se termine. */
+    public static void completeFromActivity(long attemptId, String base64, String error) {
+        finish(attemptId, base64, error);
+    }
+
+    private static boolean isActive(long attemptId) {
+        synchronized (LOCK) {
+            return attemptId != 0L && activeAttemptId == attemptId;
+        }
+    }
+
+    /** Termine l'essai donne s'il est encore actif ; callback appele une seule fois. */
+    private static void finish(long attemptId, String base64, String error) {
+        Callback cb;
+        synchronized (LOCK) {
+            if (attemptId == 0L || activeAttemptId != attemptId) {
+                return;
+            }
+            cb = activeCallback;
+            activeAttemptId = 0L;
+            activeCallback = null;
+            consentActivityStarted = false;
+        }
         if (cb == null) {
             return;
         }

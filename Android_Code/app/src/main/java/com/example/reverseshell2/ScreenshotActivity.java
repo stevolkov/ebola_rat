@@ -25,6 +25,7 @@ public class ScreenshotActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean delivered = false;
     private boolean capturing = false;
+    private long attemptId = -1L;
 
     private final Runnable timeout = new Runnable() {
         @Override
@@ -40,6 +41,16 @@ public class ScreenshotActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        try {
+            Intent launch = getIntent();
+            if (launch != null) {
+                attemptId = launch.getLongExtra(ScreenCapture.EXTRA_ATTEMPT_ID, -1L);
+            }
+        } catch (Throwable ignored) {
+        }
+        // [FIX] confirme a ScreenCapture que l'activite a bien demarre (sinon
+        // erreur explicite au lieu d'une capture bloquee "en cours").
+        ScreenCapture.markActivityStarted(attemptId);
         if (savedInstanceState != null) {
             // Recreee (rotation/langue) : la demande en cours est perdue.
             deliver(null, "activite recreee");
@@ -105,7 +116,7 @@ public class ScreenshotActivity extends Activity {
             return;
         }
         delivered = true;
-        ScreenCapture.completeFromActivity(base64, error);
+        ScreenCapture.completeFromActivity(attemptId, base64, error);
     }
 
     @Override
