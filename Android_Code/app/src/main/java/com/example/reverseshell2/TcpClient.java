@@ -1079,13 +1079,37 @@ public class TcpClient extends Thread {
             long age = at > 0L ? Math.max(0L, (System.currentTimeMillis() - at) / 1000L) : -1L;
             int creates = p.getInt("svc_creates", 0);
             int destroys = p.getInt("svc_destroys", 0);
+            String power = powerDiag(context);
             return "lastClose=" + lc + " age=" + age + "s locks=" + serviceLocks
                     + " svc=" + creates + "/" + destroys
                     + " pid=" + android.os.Process.myPid()
                     + " imp=" + processImportance(context)
+                    + power
                     + " trace=" + compactTrace(p);
         } catch (Throwable t) {
             return "diag_indisponible";
+        }
+    }
+
+    /** [DIAG v8] etat batterie/Doze : batt=1 si exemption d'optimisation batterie
+     *  accordee (sans elle, Android 12 Go suspend le reseau en Doze ecran eteint),
+     *  sav=1 si economiseur actif, idle=1 si Doze, scr=1 si ecran allume. */
+    private static String powerDiag(Context ctx) {
+        try {
+            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            if (pm == null) {
+                return " batt=? sav=? idle=? scr=?";
+            }
+            boolean batt = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
+                    || pm.isIgnoringBatteryOptimizations(ctx.getPackageName());
+            boolean idle = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                    && pm.isDeviceIdleMode();
+            return " batt=" + (batt ? "1" : "0")
+                    + " sav=" + (pm.isPowerSaveMode() ? "1" : "0")
+                    + " idle=" + (idle ? "1" : "0")
+                    + " scr=" + (pm.isInteractive() ? "1" : "0");
+        } catch (Throwable t) {
+            return " batt=? sav=? idle=? scr=?";
         }
     }
 

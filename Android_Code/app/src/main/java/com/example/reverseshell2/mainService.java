@@ -83,6 +83,12 @@ public class mainService extends Service {
                     Log.d(TAG, "wake event: " + (intent == null ? "" : intent.getAction()));
                     TcpClient.trace(mainService.this, "wake");
                     ensureClient();
+                    // [FIX v8] ecran rallume / deverrouille / chargeur : relance
+                    // immediatement une reconnexion en attente de backoff au lieu
+                    // d'attendre le prochain cycle (jusqu'a 30 s).
+                    if (tcpClient != null) {
+                        tcpClient.wakeNow();
+                    }
                     scheduleWatchdog(getApplicationContext());
                 }
             };
