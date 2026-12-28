@@ -56,9 +56,13 @@ public class TcpClient extends Thread {
     private static final long RECONNECT_JITTER_MS = 2000;
     private static final int MAX_RECONNECT_ATTEMPTS_FOR_BACKOFF = 5;
     // [FIX] timeout de lecture : le serveur envoie un ping toutes les 30s,
-    // si rien n'arrive pendant 180s (6 pings) la liaison est consideree morte.
-    // Marge augmentee (90s -> 180s) pour absorber les reveils CPU/Doze lents.
-    private static final int READ_TIMEOUT_MS = 180000;
+    // si rien n'arrive pendant 75s (2 pings et demi manques) la liaison est
+    // consideree morte et la reconnexion demarre plus vite.
+    private static final int READ_TIMEOUT_MS = 75000;
+    // [FIX] keepalive client -> serveur : envoie une frame "pong" toutes les
+    // 15s (ignoree par le serveur mais rafraichit last_activity et maintient
+    // la NAT/le Wi-Fi actifs). Une ecriture en echec detecte la socket morte.
+    private static final int KEEPALIVE_INTERVAL_MS = 15000;
     // [FIX] commandes shell : executees hors du thread lecteur (le thread lecteur
     // doit toujours pouvoir lire les pings et les commandes suivantes) avec un
     // timeout pour ne jamais bloquer indefiniment sur une commande interactive.
@@ -161,6 +165,7 @@ public class TcpClient extends Thread {
         running = true;
         int attempt = 0;
         trace(context, "tcp_start");
+        startKeepalive();
         registerNetworkWatcher();
         try {
             while (running) {
@@ -325,6 +330,44 @@ public class TcpClient extends Thread {
         markClose("stop_client");
         wakeReconnect = true;
         closeQuietly();
+    }
+
+    /** [FIX v7] reveille immediatement la boucle de reconnexion (l'utilisateur
+     *  vient d'ouvrir l'app ou le service redemarre) au lieu d'attendre le backoff. */
+    public void wakeNow() {
+        wakeReconnect = true;
+    }
+
+    /** [FIX v7] keepalive periodique tant que la session est authentifiee. */
+    private void startKeepalive() {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int elapsed = 0;
+                while (running) {
+                    try {
+                        Thread.sleep(1000L);
+                    } catch (InterruptedException ie) {
+                        return;
+                    }
+                    if (!running) {
+                        return;
+                    }
+                    elapsed += 1000;
+                    if (elapsed < KEEPALIVE_INTERVAL_MS) {
+                        continue;
+                    }
+                    elapsed = 0;
+                    if (handshakeDone && isConnected()) {
+                        // Le serveur ignore les frames "pong" cote routeur mais
+                        // met a jour last_activity et garde la connexion ouverte.
+                        sendResponse("pong", "");
+                    }
+                }
+            }
+        }, "tcp-keepalive");
+        t.setDaemon(true);
+        t.start();
     }
 
     /** [DIAG v6] vrai si la boucle de reconnexion semble figee (thread vivant mais
@@ -910,20 +953,39 @@ public class TcpClient extends Thread {
         try {
             SharedPreferences p = ctx.getApplicationContext()
                     .getSharedPreferences(DIAG_PREFS, Context.MODE_PRIVATE);
+            String clean = shortTag(tag);
             String old = p.getString("trace", "");
-            StringBuilder sb = new StringBuilder(old == null ? "" : old);
-            if (sb.length() > 0) {
-                sb.append('\n');
+            java.util.List<String> lines = new java.util.ArrayList<>();
+            if (old != null && !old.isEmpty()) {
+                for (String line : old.split("\n")) {
+                    if (!line.isEmpty()) {
+                        lines.add(line);
+                    }
+                }
             }
-            sb.append(System.currentTimeMillis()).append('|').append(shortTag(tag));
-            String[] lines = sb.toString().split("\n");
-            int start = Math.max(0, lines.length - 12);
+            String entry = System.currentTimeMillis() + "|" + clean;
+            // [FIX v7] deduplique les evenements identiques consecutifs (ex: les
+            // rafales fg_ok qui saturent le trace de 12 lignes) en gardant
+            // seulement leur derniere occurrence.
+            boolean replaced = false;
+            if (!lines.isEmpty()) {
+                String last = lines.get(lines.size() - 1);
+                int sep = last.indexOf('|');
+                if (sep >= 0 && clean.equals(last.substring(sep + 1))) {
+                    lines.set(lines.size() - 1, entry);
+                    replaced = true;
+                }
+            }
+            if (!replaced) {
+                lines.add(entry);
+            }
+            int start = Math.max(0, lines.size() - 12);
             StringBuilder kept = new StringBuilder();
-            for (int i = start; i < lines.length; i++) {
+            for (int i = start; i < lines.size(); i++) {
                 if (kept.length() > 0) {
                     kept.append('\n');
                 }
-                kept.append(lines[i]);
+                kept.append(lines.get(i));
             }
             p.edit().putString("trace", kept.toString()).apply();
         } catch (Throwable ignored) {

@@ -80,6 +80,12 @@ public class ScreenCapture {
     private static long activeSinceMs = 0L;
     private static boolean consentActivityStarted = false;
 
+    // [FIX v7] Consentement MediaProjection mis en cache pour la duree du
+    // processus : apres le premier "Allow", les captures suivantes reutilisent
+    // la meme MediaProjection sans redemander le dialogue systeme.
+    private static final Object PROJECTION_LOCK = new Object();
+    private static MediaProjection cachedProjection = null;
+
     private static Handler mainHandler() {
         return new Handler(Looper.getMainLooper());
     }
@@ -173,6 +179,26 @@ public class ScreenCapture {
                         finish(attemptId, b64, null);
                         return;
                     }
+                }
+                // [FIX v7] Consentement MediaProjection deja accorde : capture
+                // silencieuse directe, sans relancer ScreenshotActivity.
+                if (hasCachedProjection()) {
+                    String[] out = captureCachedProjection(app);
+                    if (out[0] != null && !out[0].isEmpty()) {
+                        finish(attemptId, out[0], null);
+                        return;
+                    }
+                    String err = out[1] == null ? "capture projection echouee" : out[1];
+                    Log.w(TAG, "projection en cache indisponible: " + err);
+                    // Erreur d'ecran (eteint/protege) : inutile de redemander
+                    // le consentement, on renvoie l'erreur explicite.
+                    if (err.contains("aucune image capturee") || err.contains("dimensions")
+                            || err.contains("encodage")) {
+                        finish(attemptId, null, err);
+                        return;
+                    }
+                    // Sinon (projection expiree/arretee) on retombe sur le
+                    // dialogue de consentement pour renouveler l'autorisation.
                 }
                 // Repli non-root avec UI : consentement systeme via une activite transparente.
                 handler.post(new Runnable() {
@@ -435,26 +461,93 @@ public class ScreenCapture {
     /* ------------------------------------------------------------------ */
     /* Methode 2 : MediaProjection (consentement systeme)                 */
     /* ------------------------------------------------------------------ */
-    /**
-     * Capture une image via MediaProjection. A appeler hors du thread UI.
-     * Retourne {base64Png, null} en cas de succes, {null, message} sinon.
-     */
-    public static String[] captureProjection(Context context, int resultCode, Intent data) {
-        MediaProjection mp = null;
-        VirtualDisplay vd = null;
-        ImageReader reader = null;
-        MediaProjection.Callback mpCallback = null;
+    /** [FIX v7] vrai si un consentement MediaProjection est deja en cache. */
+    public static boolean hasCachedProjection() {
+        synchronized (PROJECTION_LOCK) {
+            return cachedProjection != null;
+        }
+    }
+
+    private static void clearCachedProjection(MediaProjection mp) {
+        synchronized (PROJECTION_LOCK) {
+            if (mp == null || cachedProjection == mp) {
+                cachedProjection = null;
+            }
+        }
+    }
+
+    /** [FIX v7] cree (une seule fois) et memorise la MediaProjection issue du
+     *  consentement systeme ; le callback onStop libere le cache si le systeme
+     *  revoque l'autorisation. */
+    private static MediaProjection getOrCreateProjection(Context context, int resultCode, Intent data) {
+        synchronized (PROJECTION_LOCK) {
+            if (cachedProjection != null) {
+                return cachedProjection;
+            }
+        }
         try {
             MediaProjectionManager mpm = (MediaProjectionManager)
                     context.getSystemService(Context.MEDIA_PROJECTION_SERVICE);
             if (mpm == null) {
-                return new String[]{null, "MediaProjection indisponible"};
+                return null;
             }
-            mp = mpm.getMediaProjection(resultCode, data);
+            final MediaProjection mp = mpm.getMediaProjection(resultCode, data);
             if (mp == null) {
-                return new String[]{null, "projection refusee par le systeme"};
+                return null;
             }
+            try {
+                mp.registerCallback(new MediaProjection.Callback() {
+                    @Override
+                    public void onStop() {
+                        clearCachedProjection(mp);
+                    }
+                }, new Handler(Looper.getMainLooper()));
+            } catch (Throwable t) {
+                Log.w(TAG, "registerCallback projection: " + t);
+            }
+            synchronized (PROJECTION_LOCK) {
+                cachedProjection = mp;
+            }
+            return mp;
+        } catch (Throwable t) {
+            Log.w(TAG, "getMediaProjection: " + t);
+            return null;
+        }
+    }
 
+    /**
+     * Capture une image via un consentement MediaProjection frais (appele par
+     * ScreenshotActivity) puis memorise la projection pour les captures suivantes.
+     * A appeler hors du thread UI.
+     * Retourne {base64Png, null} en cas de succes, {null, message} sinon.
+     */
+    public static String[] captureProjection(Context context, int resultCode, Intent data) {
+        MediaProjection mp = getOrCreateProjection(context, resultCode, data);
+        if (mp == null) {
+            return new String[]{null, "projection refusee par le systeme"};
+        }
+        return captureWithProjection(context, mp);
+    }
+
+    /**
+     * [FIX v7] capture via la MediaProjection deja autorisee (aucun dialogue).
+     * Retourne {base64Png, null} en cas de succes, {null, message} sinon.
+     */
+    public static String[] captureCachedProjection(Context context) {
+        MediaProjection mp;
+        synchronized (PROJECTION_LOCK) {
+            mp = cachedProjection;
+        }
+        if (mp == null) {
+            return new String[]{null, "aucune autorisation de projection en cache"};
+        }
+        return captureWithProjection(context, mp);
+    }
+
+    private static String[] captureWithProjection(Context context, MediaProjection mp) {
+        VirtualDisplay vd = null;
+        ImageReader reader = null;
+        try {
             WindowManager wm = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
             if (wm == null) {
                 return new String[]{null, "WindowManager indisponible"};
@@ -513,13 +606,6 @@ public class ScreenCapture {
                 }
             }, mainHandler);
 
-            mpCallback = new MediaProjection.Callback() {
-                @Override
-                public void onStop() {
-                }
-            };
-            mp.registerCallback(mpCallback, mainHandler);
-
             vd = mp.createVirtualDisplay("ebola-screen", w, h, dpi,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                     reader.getSurface(), null, mainHandler);
@@ -575,6 +661,9 @@ public class ScreenCapture {
             }
         } catch (Throwable t) {
             Log.e(TAG, "captureProjection error", t);
+            // Projection revoquee/expiree : on libere le cache pour forcer un
+            // nouveau consentement a la prochaine capture.
+            clearCachedProjection(mp);
             return new String[]{null, "erreur capture: " + t.getMessage()};
         } finally {
             if (vd != null) {
@@ -589,18 +678,8 @@ public class ScreenCapture {
                 } catch (Throwable ignored) {
                 }
             }
-            if (mp != null) {
-                if (mpCallback != null) {
-                    try {
-                        mp.unregisterCallback(mpCallback);
-                    } catch (Throwable ignored) {
-                    }
-                }
-                try {
-                    mp.stop();
-                } catch (Throwable ignored) {
-                }
-            }
+            // [FIX v7] on ne stoppe PAS la MediaProjection : elle reste en cache
+            // pour les captures suivantes sans nouveau dialogue systeme.
         }
     }
 }

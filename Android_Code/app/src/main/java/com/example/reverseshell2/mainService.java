@@ -126,6 +126,11 @@ public class mainService extends Service {
         }
 
         ensureClient();
+        // [FIX v7] un lancement manuel de l'app (ou un reveil) relance tout de
+        // suite une reconnexion en attente de backoff.
+        if (tcpClient != null) {
+            tcpClient.wakeNow();
+        }
         startHealthCheck();
         scheduleWatchdog(getApplicationContext());
         // [FIX] job persiste : le systeme le re-execute apres un redemarrage
