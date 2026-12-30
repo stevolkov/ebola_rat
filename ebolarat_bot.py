@@ -730,8 +730,12 @@ class EbolaBot:
                     self.kb_shell())
         ok, res = self.control.send(command)
         if ok:
-            desc = self.control.describe(res)
             label = self.describe_command(command)
+            if isinstance(res, str):
+                # [FIX v21] commande mise en attente (client momentanement
+                # deconnecte/gele) : elle partira automatiquement a la reconnexion.
+                return True, f"{res}\nAction : {label}.", None
+            desc = self.control.describe(res)
             text = f"Commande envoyée à {desc} : {label}."
             kb = None
             if command == "shell":

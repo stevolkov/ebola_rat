@@ -320,6 +320,14 @@ def test_bot_helpers():
                            for b in row]
         check("bouton Notifications dans Messages et appels",
               "cmd:notifs" in comms_callbacks)
+        orig_send = bot.control.send
+        try:
+            bot.control.send = lambda cmd: (True, "Commande mise en attente")
+            ok_q, msg_q, kb_q = bot.send_command_to_active("getNotifications")
+            check("commande mise en attente affichee",
+                  ok_q and "attente" in msg_q and kb_q is None, msg_q)
+        finally:
+            bot.control.send = orig_send
     finally:
         bot.control.sessions = orig_sessions
         bot.control.active_session = orig_active

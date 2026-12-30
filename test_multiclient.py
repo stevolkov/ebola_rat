@@ -566,6 +566,43 @@ def main():
             finally:
                 server.display_client_response = orig_display
 
+        # --- 8ter. Commande en attente -> livree a la reconnexion ---
+        print("\n[8ter] Commande mise en attente et livree apres reconnexion")
+        q1 = FakeClient(port, "device-Q", "QModel")
+        extra_clients.append(q1)
+        q1.start()
+        q_ok = wait_until(
+            lambda: server.manager.get_by_client("device-Q") is not None, 4.0)
+        sess_q = server.manager.get_by_client("device-Q") if q_ok else None
+        check("session Q creee", sess_q is not None)
+        if sess_q is not None:
+            server.set_active_session(sess_q.session_id)
+            q1.close()
+            wait_until(lambda: server.get_active_session() is None and
+                       server.manager.get_by_client("device-Q") is None, 4.0)
+            ok_q, res_q = server.control_send(None, "getLocation")
+            check("commande mise en attente quand le client actif est hors ligne",
+                  ok_q and isinstance(res_q, str), f"res={res_q!r}")
+            q2 = FakeClient(port, "device-Q", "QModel")
+            extra_clients.append(q2)
+            q2.start()
+            reconnected = wait_until(
+                lambda: (server.manager.get_by_client("device-Q") is not None and
+                         server.manager.get_by_client("device-Q") is not sess_q), 4.0)
+            new_sess_q = server.manager.get_by_client("device-Q")
+            check("client Q reconnecte avec une nouvelle session", reconnected)
+            cmds = q2.wait_for("cmd", 1, 3.0) if reconnected else []
+            check("commande en attente livree apres reconnexion",
+                  any("getLocation" in c for c in cmds), f"cmds={cmds}")
+            delivered = wait_until(
+                lambda: new_sess_q is not None and len(new_sess_q.history) > 0, 3.0)
+            check("reponse a la commande en attente enregistree",
+                  delivered and any("reply-from-device-Q" in h[2]
+                                    for h in new_sess_q.history),
+                  f"history={list(new_sess_q.history) if new_sess_q else None}")
+            check("terminal actif restaure sur la reconnexion Q",
+                  server.get_active_session() is new_sess_q)
+
         # --- 9. Arret / redemarrage serveur : reconnexion auto des clients ---
         print("\n[9] Arret puis redemarrage du serveur")
         for cl in (a, b, c, b2) + tuple(extra_clients):

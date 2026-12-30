@@ -111,6 +111,12 @@ HEARTBEAT_INTERVAL = float(os.environ.get("EBOLARAT_HEARTBEAT_INTERVAL", "30"))
 # les ~1 s) est acceptee beaucoup plus vite sans attendre 10 s.
 RECONNECT_GRACE = float(os.environ.get("EBOLARAT_RECONNECT_GRACE", "3"))
 
+# [FIX v21] Commandes envoyees pendant une coupure/veille du client (reseau
+# coupe, app gelee par la ROM...) : conservees en attente et envoyees
+# automatiquement des le hello-ack de la reconnexion suivante.
+PENDING_COMMAND_TTL = float(os.environ.get("EBOLARAT_PENDING_CMD_TTL", "120"))
+PENDING_COMMANDS_MAX = 20
+
 # [FIX] Verrou d'affichage : evite que les threads lecteurs ecrivent en meme temps
 #       que le prompt CLI (lignes melangees).
 _PRINT_LOCK = threading.Lock()
@@ -579,6 +585,8 @@ class ClientSession:
                       f"Terminal actif restaure automatiquement: sessionId={self.session_id} "
                       f"clientId={self.client_id}")
         self.server._emit_event({"type": "session_authenticated", "session": self})
+        # [FIX v21] livraison des commandes mises en attente pendant la coupure.
+        self.server.flush_pending_commands(self)
 
     # ------------------------------------------------------------------
     # API utilisee par le serveur pour piloter ce terminal
@@ -663,6 +671,9 @@ class MultiClientServer:
         # re-selectionner automatiquement sa nouvelle session a la reconnexion.
         self._active_client_id = None
         self._active_lock = threading.Lock()
+        # [FIX v21] file de commandes en attente : (clientId, commande, timestamp)
+        self._pending_commands = deque()
+        self._pending_lock = threading.Lock()
         # Labels utilisateur : alias (minuscule) -> (clientId, libelle affiche)
         # Le label est lie au clientId : il survit donc aux reconnexions du client.
         self._labels = {}
@@ -702,6 +713,61 @@ class MultiClientServer:
             except Exception:
                 # un listener defaillant ne doit jamais casser le serveur
                 traceback.print_exc()
+
+    # --- file de commandes en attente de reconnexion ------------------------
+    def queue_pending_command(self, client_id, command):
+        """[FIX v21] Met une commande en attente pour un client (TTL 120 s)."""
+        command = "" if command is None else str(command)
+        if not client_id or not command.strip():
+            return False
+        now = time.time()
+        with self._pending_lock:
+            while (self._pending_commands and
+                   now - self._pending_commands[0][2] > PENDING_COMMAND_TTL):
+                self._pending_commands.popleft()
+            if len(self._pending_commands) >= PENDING_COMMANDS_MAX:
+                self._pending_commands.popleft()
+            self._pending_commands.append((client_id, command, now))
+        return True
+
+    def pending_command_count(self):
+        now = time.time()
+        with self._pending_lock:
+            return sum(1 for (_cid, _cmd, ts) in self._pending_commands
+                       if now - ts <= PENDING_COMMAND_TTL)
+
+    def flush_pending_commands(self, session):
+        """[FIX v21] Envoie au client qui vient de se reconnecter les commandes
+        mises en attente pendant sa coupure. Retourne le nombre envoye."""
+        if session is None or not session.is_alive() or not session.client_id:
+            return 0
+        now = time.time()
+        to_send = []
+        with self._pending_lock:
+            keep = deque()
+            for cid, cmd, ts in self._pending_commands:
+                if now - ts > PENDING_COMMAND_TTL:
+                    continue
+                if cid == session.client_id:
+                    to_send.append(cmd)
+                else:
+                    keep.append((cid, cmd, ts))
+            self._pending_commands = keep
+        sent = 0
+        for idx, cmd in enumerate(to_send):
+            if session.send_command(cmd):
+                sent += 1
+            else:
+                # socket morte entre-temps : on remet le reste dans l'ordre
+                for rest in to_send[idx:]:
+                    self.queue_pending_command(session.client_id, rest)
+                break
+        if sent:
+            with _PRINT_LOCK:
+                print(stdOutput("info") +
+                      f"{sent} commande(s) en attente envoyee(s) apres reconnexion "
+                      f"clientId={session.client_id}")
+        return sent
 
     # --- lancement / arret --------------------------------------------------
     def start(self):
@@ -1322,9 +1388,19 @@ class MultiClientServer:
         command = "" if command is None else str(command)
         if not command.strip():
             return False, "Commande vide"
-        if ref is None or str(ref).strip().lower() in ("", "active"):
+        is_active_ref = ref is None or str(ref).strip().lower() in ("", "active")
+        # [FIX v21] shell/exit ne sont pas mis en attente (etat shell cote bot)
+        no_queue = command.strip().lower() in ("shell", "exit", "bye")
+        if is_active_ref:
             session = self.get_active_session()
             if session is None:
+                # [FIX v21] client actif connu mais momentanement deconnecte
+                # (veille/gelee de la ROM) : on garde la commande pour sa
+                # reconnexion au lieu de la perdre.
+                if (not no_queue and self._active_client_id and
+                        self.queue_pending_command(self._active_client_id, command)):
+                    return True, ("Commande mise en attente : le client va se reconnecter "
+                                  "et l'executera automatiquement.")
                 return False, ("Aucun terminal actif : choisis un client dans "
                                "la liste ou utilise send <ref> <commande>.")
         else:
@@ -1332,9 +1408,18 @@ class MultiClientServer:
             if session is None:
                 return False, err or "Client introuvable"
             if not session.is_alive():
+                if (not no_queue and session.client_id and
+                        self.queue_pending_command(session.client_id, command)):
+                    return True, ("Commande mise en attente pour ce client : elle sera "
+                                  "envoyee a sa reconnexion.")
                 return False, f"Session inactive: {session.session_id[:8]}"
         if session.send_command(command):
             return True, session
+        # [FIX v21] echec d'envoi (socket morte) : la commande part en attente.
+        cid = session.client_id or self._active_client_id
+        if not no_queue and cid and self.queue_pending_command(cid, command):
+            return True, ("Commande mise en attente : la session a ete coupee, elle sera "
+                          "envoyee a la reconnexion du client.")
         return False, "Echec d'envoi (session deconnectee ?)"
 
     def control_broadcast(self, command):
