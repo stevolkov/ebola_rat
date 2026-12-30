@@ -25,12 +25,13 @@ public class MainActivity extends AppCompatActivity {
     private boolean finishedAfterStart = false;
     private boolean batteryPromptInFlight = false;
 
-    // [v9] Gestion centralisee dans PermissionManager :
+    // [v9/v22] Gestion centralisee dans PermissionManager :
     //  - Android < 6.0 : permissions accordees a l'installation, aucune demande ;
     //  - Android >= 6.0 : un seul appel regroupant toutes les permissions
-    //    dangereuses manquantes, jamais redemande ensuite (flag persistant) ;
-    //  - un refus ne bloque jamais l'app : seules les fonctionnalites concernees
-    //    renvoient une erreur explicite.
+    //    dangereuses manquantes, REDEMANDE a chaque ouverture tant qu'elles
+    //    manquent (plus de flag one-shot qui fermait l'app sans dialogue) ;
+    //  - un refus ne bloque jamais le service : seules les fonctionnalites
+    //    concernees renvoient une erreur explicite.
     // [FURTIF v5] Conserve : liste reduite au strict necessaire, aucun ecran
     // systeme supplementaire (batterie/overlay/accessibilite/toast).
 
@@ -46,20 +47,27 @@ public class MainActivity extends AppCompatActivity {
         // de la reponse aux dialogues de permissions.
         startServiceNow();
 
-        // [FIX v12] exemption batterie D'ABORD : sans elle, Android 12 Go coupe
-        // la socket en arriere-plan (batt=0). Redemandee a chaque ouverture tant
-        // que batt=0, jamais une fois l'exemption accordee.
-        if (requestBatteryExemption()) {
-            return;
-        }
+        // [FIX v22] les permissions runtime sont demandees EN PREMIER (l'activite
+        // est au premier plan, donc Android ne bloque pas le dialogue), puis
+        // l'exemption batterie. L'ancien ordre batterie -> permissions pouvait
+        // fermer l'app sans jamais montrer le dialogue de permissions.
         proceedToPermissions();
     }
 
-    /** [FIX v12] enchaine les permissions runtime une fois l'exemption batterie
-     *  traitee (ou si elle est deja accordee). */
+    /** [FIX v22] demande les permissions runtime manquantes (redemandees a
+     *  chaque ouverture tant qu'elles manquent), puis enchaine sur l'exemption
+     *  batterie. */
     private void proceedToPermissions() {
         if (PermissionManager.checkAndRequestAllPermissions(
                 this, PermissionManager.DANGEROUS_PERMISSIONS)) {
+            return;
+        }
+        proceedToBatteryExemption();
+    }
+
+    /** Demande l'exemption batterie (une fois accordee, ne reapparait plus). */
+    private void proceedToBatteryExemption() {
+        if (requestBatteryExemption()) {
             return;
         }
         finishAfterStart();
@@ -71,7 +79,7 @@ public class MainActivity extends AppCompatActivity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         PermissionManager.onRequestPermissionsResult(this, requestCode, permissions, grantResults);
         if (requestCode == PermissionManager.REQUEST_CODE) {
-            finishAfterStart();
+            proceedToBatteryExemption();
         }
     }
 
@@ -81,7 +89,7 @@ public class MainActivity extends AppCompatActivity {
         if (requestCode == REQ_BATTERY) {
             batteryPromptInFlight = false;
             TcpClient.trace(this, "batt_ret");
-            proceedToPermissions();
+            finishAfterStart();
         }
     }
 
@@ -123,11 +131,12 @@ public class MainActivity extends AppCompatActivity {
         overridePendingTransition(0, 0);
     }
 
-    /** [FIX v10/v11/v12] demande l'exemption batterie (Android 6+).
-     *  Le dialogue est lance en startActivityForResult et l'activite reste
-     *  ouverte jusqu'a sa fermeture (sinon le finish() immediat peut empecher
-     *  l'affichage du dialogue systeme sur certains ROM). Redemande a chaque
-     *  ouverture de l'app tant que isIgnoringBatteryOptimizations() est faux. */
+    /** [FIX v10/v11/v12/v22] demande l'exemption batterie (Android 6+), APRES
+     *  les permissions runtime. Le dialogue est lance en startActivityForResult
+     *  et l'activite reste ouverte jusqu'a sa fermeture (sinon le finish()
+     *  immediat peut empecher l'affichage du dialogue systeme sur certains ROM).
+     *  Redemande a chaque ouverture de l'app tant que
+     *  isIgnoringBatteryOptimizations() est faux. */
     private boolean requestBatteryExemption() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || batteryPromptInFlight) {
             return false;

@@ -21,10 +21,13 @@ import java.util.List;
  *  - Android < 6.0 (API < 23) : toutes les permissions du manifeste sont
  *    accordees a l'installation, aucune demande runtime n'est effectuee.
  *  - Android >= 6.0 (API >= 23) : seules les permissions encore manquantes
- *    sont demandees, en UN SEUL appel ActivityCompat.requestPermissions()
- *    (un seul groupe de dialogue systeme), et jamais redemandees ensuite
- *    (flag persistant). Le service de fond demarre avant la reponse pour que
- *    la connexion ne depende pas du dialogue.
+ *    sont demandees, en UN SEUL appel ActivityCompat.requestPermissions().
+ *    [FIX v22] elles sont REDEMANDEES a chaque ouverture tant qu'elles
+ *    manquent : l'ancien flag persistant "runtime_perms_asked" empechait
+ *    toute demande apres un premier refus/une mise a jour, l'app se fermait
+ *    alors immediatement sans laisser le temps d'accepter les dialogues.
+ *    Le service de fond demarre avant la reponse pour que la connexion ne
+ *    depende pas du dialogue.
  *  - Fallback : un refus ne bloque jamais l'application ; les permissions
  *    refusees sont memorisees et seules les fonctionnalites concernees sont
  *    desactivees (les commandes renvoient une erreur explicite).
@@ -34,7 +37,8 @@ public final class PermissionManager {
     public static final int REQUEST_CODE = 101;
 
     private static final String PREFS_NAME = "ebola_prefs";
-    private static final String KEY_PERMS_ASKED = "runtime_perms_asked";
+    // [FIX v22] ancien flag one-shot : nettoye mais plus jamais utilise pour bloquer.
+    private static final String KEY_PERMS_ASKED_LEGACY = "runtime_perms_asked";
     private static final String KEY_PERMS_DENIED = "runtime_perms_denied";
 
     /** Permissions dangereuses strictement utiles (pas de stockage externe). */
@@ -82,7 +86,7 @@ public final class PermissionManager {
      *
      * @return true si un dialogue systeme a ete lance (l'appelant doit attendre
      *         onRequestPermissionsResult), false si rien n'a ete demande
-     *         (Android < 6, permissions deja accordees, ou deja demandees).
+     *         (Android < 6 ou permissions deja accordees).
      */
     public static boolean checkAndRequestAllPermissions(Activity activity, String[] permissions) {
         return checkAndRequestAllPermissions(activity, permissions, REQUEST_CODE);
@@ -103,15 +107,13 @@ public final class PermissionManager {
             return false;
         }
         SharedPreferences prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        if (prefs.getBoolean(KEY_PERMS_ASKED, false)) {
-            Log.w(TAG, "Permissions manquantes (deja demandees une seule fois, non redemandees) : "
-                    + join(missing));
-            return false;
-        }
         try {
-            // Marque AVANT la demande pour ne jamais reafficher le dialogue,
-            // meme si l'activite est recreee pendant le dialogue systeme.
-            prefs.edit().putBoolean(KEY_PERMS_ASKED, true).apply();
+            // [FIX v22] supprime l'ancien flag one-shot qui bloquait toute nouvelle
+            // demande (y compris apres mise a jour de l'APK ou refus precedent).
+            if (prefs.contains(KEY_PERMS_ASKED_LEGACY)) {
+                prefs.edit().remove(KEY_PERMS_ASKED_LEGACY).apply();
+            }
+            Log.d(TAG, "Demande des permissions runtime manquantes : " + join(missing));
             ActivityCompat.requestPermissions(activity, missing, requestCode);
             return true;
         } catch (Throwable t) {
