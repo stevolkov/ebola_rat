@@ -292,18 +292,26 @@ def test_bot_helpers():
         bot.control.active_session = lambda: None
         bot.control._running = True
         keyboards = [bot.kb_main(), bot.kb_sessions(), bot.kb_commands(), bot.kb_info(),
-                     bot.kb_comms(), bot.kb_audio(), bot.kb_video(), bot.kb_shell(),
-                     bot.kb_server(), bot.kb_confirm("confirm:bye_yes")]
+                     bot.kb_comms(), bot.kb_audio(), bot.kb_photo(), bot.kb_video(),
+                     bot.kb_shell(), bot.kb_server(), bot.kb_confirm("confirm:bye_yes")]
         too_long = []
+        with_emoji = []
+        emoji_chars = set("📱⚙📡🔄📜ℹ📍✉📞📋🖼📸🎥🎤📳🐚❌⬅✅🔴🟢▶⏹⚠📤🏷")
         for kb in keyboards:
             for row in kb.inline_keyboard:
                 for btn in row:
                     if btn.callback_data and len(btn.callback_data.encode("utf-8")) > 64:
                         too_long.append(btn.callback_data)
+                    if any(ch in emoji_chars for ch in (btn.text or "")):
+                        with_emoji.append(btn.text)
         check("callback_data <= 64 octets", not too_long, too_long)
+        check("aucun emoji dans les boutons", not with_emoji, with_emoji)
         check("tous les boutons de commande connus",
               all(k in eb.CLIENT_COMMANDS for k in
                   ("devinfo", "getip", "sms_in", "screenshot", "shell_quit")))
+        check("libelles de commande lisibles",
+              "Photo" in eb.EbolaBot.describe_command("takepic 1")
+              and "Démarrage vidéo" in eb.EbolaBot.describe_command("startVideo 1"))
     finally:
         bot.control.sessions = orig_sessions
         bot.control.active_session = orig_active
@@ -322,9 +330,15 @@ def test_bot_async_events():
 
     sent = []
 
+    edited = []
+
     class FakeTelegramBot:
         async def send_message(self, **kwargs):
             sent.append(("msg", kwargs.get("chat_id"), kwargs.get("text")))
+
+        async def edit_message_text(self, **kwargs):
+            edited.append((kwargs.get("chat_id"), kwargs.get("message_id"), kwargs.get("text")))
+            return True
 
     async def scenario():
         tmp_state = os.path.join(tempfile.gettempdir(), f"ebola_bot_state_test_{os.getpid()}.json")
@@ -378,6 +392,65 @@ def test_bot_async_events():
                   len(files) == 3 and all(f[5] for f in files), files)
             check("legende de reassemblage presente",
                   any("concat" in (f[4] or "").lower() for f in files))
+
+            # flux boutons camera : clic direct + prompt separe sans renvoyer le menu
+            calls = []
+            replies = []
+            session = FakeSession()
+
+            def fake_send(command, ref=None):
+                calls.append(command)
+                return True, session
+
+            bot.control._running = True
+            bot.control.active_session = lambda: session
+            bot.control.send = fake_send
+
+            class Sent:
+                chat_id = 42
+                message_id = 99
+
+            class FakeMessage:
+                chat_id = 42
+
+                async def reply_text(self, text, reply_markup=None, **kw):
+                    replies.append((text, reply_markup))
+                    return Sent()
+
+            class FakeQuery:
+                def __init__(self, data):
+                    self.data = data
+                    self.message = FakeMessage()
+                    self.from_user = SimpleNamespace(id=1)
+
+                async def answer(self, *a, **k):
+                    return True
+
+                async def edit_message_text(self, *a, **k):
+                    return True
+
+            await bot.handle_callback(FakeQuery(""), "takepic:1")
+            check("bouton camera lance directement takepic 1", calls and calls[-1] == "takepic 1", calls)
+            check("confirmation photo sans renvoyer le menu",
+                  replies and "Photo (caméra 1)" in replies[-1][0], replies)
+
+            calls.clear()
+            replies.clear()
+            await bot.handle_callback(FakeQuery(""), "prompt:takepic")
+            check("prompt photo envoye sans ecraser le menu",
+                  replies and "numéro de la caméra" in replies[-1][0].lower() and not edited)
+            check("saisie en attente enregistree", (42, 1) in bot.pending, bot.pending)
+            edited.clear()
+
+            class FakeUpdate:
+                effective_chat = SimpleNamespace(id=42)
+                effective_user = SimpleNamespace(id=1)
+                message = SimpleNamespace(text="1", reply_text=FakeMessage().reply_text)
+
+            await bot.on_text(FakeUpdate(), None)
+            check("saisie '1' envoie takepic 1", calls and calls[-1] == "takepic 1", calls)
+            check("confirmation remplace le message de saisie",
+                  edited and "Photo (caméra 1)" in edited[-1][2], edited)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
             try:

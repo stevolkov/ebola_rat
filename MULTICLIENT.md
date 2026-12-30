@@ -413,7 +413,7 @@ quelques secondes.
 | `telegram_control.py` | **Nouveau** | `ServerControl` : démarrage/arrêt/redémarrage du serveur TCP dans le même processus que le bot, sessions/terminal actif, commandes, labels, logs, broadcast, relais des événements serveur vers le bot. |
 | `ebolarat_bot.py` | **Nouveau** | Télécommande Telegram (`python-telegram-bot` 21, long polling) : menus inline pour toutes les commandes serveur/client, start/stop/restart du serveur, réception automatique des réponses et captures (découpage vidéo/audio > 45 Mo), allowlist d'IDs admin, état des chats persisté dans `bot_state.json`. Config via `.env` (voir `.env.example`). |
 | `media_splitter.py` | **Nouveau** | Préparation des fichiers pour Telegram : segments MP4 lisibles via ffmpeg/ffprobe si disponibles, sinon découpage binaire `.partNNN` + instructions de réassemblage ; nettoyage des dossiers temporaires. |
-| `test_bot_control.py` | **Nouveau** | Tests automatisés sans réseau Telegram : `ServerControl` (start/stop/restart, sessions, commandes, labels, broadcast, événements `response`/`file_saved`), `media_splitter`, helpers et tailles de `callback_data` du bot (35 assertions). |
+| `test_bot_control.py` | **Nouveau** | Tests automatisés sans réseau Telegram : `ServerControl` (start/stop/restart, sessions, commandes, labels, broadcast, événements `response`/`file_saved`), `media_splitter`, helpers, tailles de `callback_data`, absence d'emojis dans les boutons et flux boutons caméra / saisie séparée (47 assertions). |
 | `ebolarat.py` | **Modifié** | `--shell` lance `MultiClientServer` (multi-client par défaut). `--legacy` garde `get_shell` mono-client. Ajout de `--token`. |
 | `test_multiclient.py` | **Nouveau** | Test d'intégration automatisé (3 clients simulés + clients auto-reconnectés, 55 assertions : routage isolé, heartbeat, zombie/hello-nack, redémarrage serveur, sessions/labels/préfixes/`@`/`send`/`all`, sauvegarde `Dumps/Screenshot_*.png`). |
 | `utils.py` | **Modifié** | Build Gradle de `Android_Code` (JDK 17/SDK 34), injection IP/port/icône/`--token` dans `config.java` puis restauration. |
@@ -547,14 +547,20 @@ Le bot Telegram remplace le CLI pour piloter le serveur et les clients à distan
 3. Vérifier la config : `python ebolarat_bot.py --check`
 4. Lancer : `python ebolarat_bot.py` (Windows et Linux). Le serveur TCP démarre
    automatiquement (`EBOLARAT_AUTOSTART=1`) et reste contrôlable depuis les
-   boutons `📡 Serveur` (démarrer / arrêter / redémarrer). Le bot reste vivant
+   boutons `Serveur` (démarrer / arrêter / redémarrer). Le bot reste vivant
    même serveur arrêté. `ebolarat.py --shell` reste disponible mais ne peut pas
    écouter le même port en même temps.
-5. Dans Telegram : `/start`, `📱 Clients` pour choisir le client actif,
-   `⚙️ Commandes` pour toutes les commandes client, boutons de saisie pour les
-   arguments (`vibrate`, `takepic`, `startVideo`, commande libre, labels,
-   broadcast), champ texte libre pour le shell (bouton `🐚 Shell` puis
-   `⏹️ Quitter le shell`).
+5. Dans Telegram (interface sans emojis, pensée pour un utilisateur non
+   technique) : `/start` affiche un guide en 3 étapes ; `Clients` pour choisir
+   l'appareil actif ; `Commandes` regroupe les catégories `Informations`,
+   `Messages et appels`, `Localisation`, `Capture d'écran`, `Photo`, `Vidéo`,
+   `Audio`, `Presse-papiers`, `Vibration`, `Shell`, `Commande libre`.
+   Les menus Photo/Vidéo proposent directement `Caméra 0`, `Caméra 1`,
+   `Caméra 2` (plus `Autre numéro` et `Lister les caméras`) : la capture démarre
+   au clic, sans saisie d'ID, dans un nouveau message et le menu reste ouvert.
+   Les saisies (vibration, commande libre, labels, broadcast) s'affichent dans
+   un message séparé avec `Annuler` ; la confirmation remplace ce message au
+   lieu de renvoyer le menu.
    **Groupe** : désactiver le privacy mode du bot via @BotFather
    (`/setprivacy` → `Disable`) pour qu'il reçoive les réponses texte de saisie,
    ou utiliser des chats privés avec chaque admin.
