@@ -53,10 +53,12 @@ import java.util.concurrent.Executors;
 public class TcpClient extends Thread {
     private static final String TAG = "TcpClientClass";
     private static final int CONNECT_TIMEOUT = 5000;
-    // [FIX] reconnexion : backoff exponentiel 3s -> 30s + jitter 0-2s
-    private static final int RECONNECT_BASE_DELAY_MS = 3000;
+    // [FIX v18] reconnexion : premier delai court (1s) puis backoff exponentiel
+    // jusqu'a 30s + jitter 0-0,5s, pour retablir la session au plus vite apres
+    // une coupure radio ecran eteint / bascule reseau.
+    private static final int RECONNECT_BASE_DELAY_MS = 1000;
     private static final int RECONNECT_MAX_DELAY_MS = 30000;
-    private static final long RECONNECT_JITTER_MS = 2000;
+    private static final long RECONNECT_JITTER_MS = 500;
     private static final int MAX_RECONNECT_ATTEMPTS_FOR_BACKOFF = 5;
     // [FIX] timeout de lecture : le serveur envoie un ping toutes les 30s,
     // si rien n'arrive pendant 75s (2 pings et demi manques) la liaison est
@@ -101,6 +103,11 @@ public class TcpClient extends Thread {
     private static volatile TcpClient CURRENT = null;
     // [DIAG] etat des verrous du service, remonte au serveur dans le hello suivant.
     public static volatile String serviceLocks = "cpu=? wifi=?";
+    // [DIAG v18] horodatage des derniers echanges utiles : age du dernier pong
+    // envoye et de la derniere frame recue du serveur (detecte un gel silencieux
+    // en veille sans attendre le timeout de lecture).
+    private static volatile long lastPongAtMs = 0L;
+    private static volatile long lastRxAtMs = 0L;
     private static final String DIAG_PREFS = "ebola_diag";
     private volatile String closeReason = "";
     // [DIAG] true si le dernier essai s'est vu refuser par hello-nack (doublon
@@ -318,31 +325,12 @@ public class TcpClient extends Thread {
             networkCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
-                    // [FIX v10] memorise le nouveau reseau actif pour que le
-                    // watcher suive le reseau qui porte la socket, pas un reseau
-                    // tiers. Si une session est etablie sur un reseau plus ancien,
-                    // on conserve la socket (l'OS peut la maintenir sur l'ancien
-                    // reseau le temps d'une bascule).
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        try {
-                            ConnectivityManager cm = (ConnectivityManager)
-                                    context.getSystemService(Context.CONNECTIVITY_SERVICE);
-                            if (cm != null && connectNetwork != null
-                                    && cm.getActiveNetwork() != null
-                                    && !cm.getActiveNetwork().equals(connectNetwork)) {
-                                Log.d(TAG, "Reseau actif change : ancienne=" + connectNetwork
-                                        + " nouvelle=" + cm.getActiveNetwork());
-                                // Ne pas fermer : la socket peut survivre a la bascule.
-                                // On met a jour la reference pour le futur onLost.
-                                connectNetwork = cm.getActiveNetwork();
-                            }
-                        } catch (Throwable t) {
-                            Log.w(TAG, "Mise a jour reseau actif impossible: " + t);
-                        }
-                    }
-                    // [FIX] ne jamais couper une session etablie lors d'un
-                    // changement de reseau par defaut : on ecourte seulement
-                    // l'attente de backoff si le client est deconnecte.
+                    // [FIX v18] la socket est desormais creee sur le reseau actif
+                    // (Network.getSocketFactory/bindSocket, API publique) et reste
+                    // liee a ce reseau : on ne remplace plus connectNetwork ici.
+                    // Si ce reseau disparait, onLost() fermera la socket pour
+                    // reconnecter sur le nouveau reseau par defaut ; si un autre
+                    // reseau arrive, la session en cours est conservee.
                     if (!isConnected()) {
                         Log.d(TAG, "Reseau disponible -> reconnexion immediate");
                         trace(context, "net_avail");
@@ -458,6 +446,21 @@ public class TcpClient extends Thread {
         wakeReconnect = true;
     }
 
+    /** [FIX v18] pong immediat (ex: ecran qui s'eteint) pour garder la NAT et la
+     *  radio actives avant l'entree en veille, sans toucher a une session etablie.
+     *  Si la session est deja tombee, reveille la reconnexion. */
+    public void sendPongNow(String reason) {
+        if (handshakeDone && isConnected()) {
+            if (reason != null && !reason.isEmpty()) {
+                trace(context, "ka_" + shortTag(reason));
+            }
+            lastPongAtMs = System.currentTimeMillis();
+            sendResponse("pong", "");
+        } else {
+            wakeReconnect = true;
+        }
+    }
+
     /** [FIX v7] keepalive periodique tant que la session est authentifiee. */
     private void startKeepalive() {
         Thread t = new Thread(new Runnable() {
@@ -481,6 +484,7 @@ public class TcpClient extends Thread {
                     if (handshakeDone && isConnected()) {
                         // Le serveur ignore les frames "pong" cote routeur mais
                         // met a jour last_activity et garde la connexion ouverte.
+                        lastPongAtMs = System.currentTimeMillis();
                         sendResponse("pong", "");
                     }
                 }
@@ -508,38 +512,45 @@ public class TcpClient extends Thread {
         handshakeDone = false;
         nackSeen = false;
 
+        // [FIX v18] reseau actif memorise avant la creation de la socket : la
+        // socket est creee directement sur ce reseau via l'API publique
+        // Network.getSocketFactory()/bindSocket() (Android 6+). L'ancienne
+        // reflexion Socket.bindNetwork() visait une API cachee bloquee sur les
+        // Android recents et pouvait echouer silencieusement.
+        Network activeNetwork = null;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager)
+                        context.getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    activeNetwork = cm.getActiveNetwork();
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "Reseau actif indetermine: " + t);
+            }
+        }
         try {
-            Socket s = new Socket();
+            Socket s = null;
+            if (activeNetwork != null) {
+                try {
+                    s = activeNetwork.getSocketFactory().createSocket();
+                } catch (Throwable t) {
+                    Log.w(TAG, "Creation socket sur reseau actif impossible: " + t);
+                }
+            }
+            if (s == null) {
+                s = new Socket();
+                if (activeNetwork != null) {
+                    try {
+                        activeNetwork.bindSocket(s);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "bindSocket impossible: " + t);
+                    }
+                }
+            }
             // affectee tot pour que closeQuietly() ferme aussi en cas d'echec de connect
             socket = s;
-            // [FIX] memorise le reseau par defaut qui porte la socket (API 23+)
-            // pour ne pas la fermer sur onLost d'un reseau tiers.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                try {
-                    ConnectivityManager cm = (ConnectivityManager)
-                            context.getSystemService(Context.CONNECTIVITY_SERVICE);
-                    if (cm != null) {
-                        connectNetwork = cm.getActiveNetwork();
-                    }
-                } catch (Throwable t) {
-                    Log.w(TAG, "Reseau actif indetermine: " + t);
-                }
-            }
-            // [FIX v10] lie la socket au reseau actif enregistre : sans ca, l'OS peut
-            // utiliser un autre reseau que celui surveille par le watcher, et onLost()
-            // couperait la socket alors qu'elle est encore valide sur un autre reseau.
-            // bindNetwork() est une API Android (>= 23) : appelee par reflexion pour
-            // rester compilable avec -source 8.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && connectNetwork != null) {
-                try {
-                    java.lang.reflect.Method m =
-                            s.getClass().getMethod("bindNetwork",
-                                    Class.forName("android.net.Network"));
-                    m.invoke(s, connectNetwork);
-                } catch (Throwable t) {
-                    Log.w(TAG, "bindNetwork impossible: " + t);
-                }
-            }
+            connectNetwork = activeNetwork;
             s.connect(new InetSocketAddress(config.IP, Integer.parseInt(config.port)), CONNECT_TIMEOUT);
             // [FIX] timeout de lecture : si le serveur ne repond plus (ou plus de ping recu)
             // pendant READ_TIMEOUT_MS, la lecture echoue -> reconnexion automatique.
@@ -569,6 +580,8 @@ public class TcpClient extends Thread {
                         Log.d(TAG, "Serveur a ferme la connexion");
                         break;
                     }
+                    // [DIAG v18] derniere frame recue du serveur (heartbeat/ping/commande)
+                    lastRxAtMs = System.currentTimeMillis();
                     handleFrame(frame);
                 } catch (SocketTimeoutException e) {
                     // [FIX] aucun octet recu pendant READ_TIMEOUT_MS (heartbeat perdu)
@@ -1292,11 +1305,16 @@ public class TcpClient extends Thread {
             int creates = p.getInt("svc_creates", 0);
             int destroys = p.getInt("svc_destroys", 0);
             String power = powerDiag(context);
+            long pongAge = lastPongAtMs > 0L
+                    ? Math.max(0L, (System.currentTimeMillis() - lastPongAtMs) / 1000L) : -1L;
+            long rxAge = lastRxAtMs > 0L
+                    ? Math.max(0L, (System.currentTimeMillis() - lastRxAtMs) / 1000L) : -1L;
             return "lastClose=" + lc + " age=" + age + "s locks=" + serviceLocks
                     + " svc=" + creates + "/" + destroys
                     + " pid=" + android.os.Process.myPid()
                     + " imp=" + processImportance(context)
                     + power
+                    + " pongAge=" + pongAge + "s rxAge=" + rxAge + "s"
                     + " trace=" + compactTrace(p);
         } catch (Throwable t) {
             return "diag_indisponible";
@@ -1331,9 +1349,57 @@ public class TcpClient extends Thread {
                     + " sav=" + (pm.isPowerSaveMode() ? "1" : "0")
                     + " idle=" + (idle ? "1" : "0")
                     + " scr=" + (pm.isInteractive() ? "1" : "0")
-                    + " ds=" + ds;
+                    + " ds=" + ds
+                    + " net=" + networkDiag(ctx);
         } catch (Throwable t) {
-            return " batt=? sav=? idle=? scr=? ds=?";
+            return " batt=? sav=? idle=? scr=? ds=? net=?";
+        }
+    }
+
+    /** [DIAG v18] transport du reseau actif : wifi / mobile / eth / vpn / none. */
+    private static String networkDiag(Context ctx) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) {
+                return "?";
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Network active = cm.getActiveNetwork();
+                if (active == null) {
+                    return "none";
+                }
+                NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                if (caps == null) {
+                    return "?";
+                }
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    return "wifi";
+                }
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                    return "mobile";
+                }
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                    return "eth";
+                }
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    return "vpn";
+                }
+                return "other";
+            }
+            android.net.NetworkInfo ni = cm.getActiveNetworkInfo();
+            if (ni == null || !ni.isConnected()) {
+                return "none";
+            }
+            if (ni.getType() == ConnectivityManager.TYPE_WIFI) {
+                return "wifi";
+            }
+            if (ni.getType() == ConnectivityManager.TYPE_MOBILE) {
+                return "mobile";
+            }
+            return "other";
+        } catch (Throwable t) {
+            return "?";
         }
     }
 
@@ -1342,8 +1408,8 @@ public class TcpClient extends Thread {
         if (s == null) {
             return "";
         }
-        StringBuilder sb = new StringBuilder(Math.min(s.length(), 720));
-        for (int i = 0; i < s.length() && sb.length() < 720; i++) {
+        StringBuilder sb = new StringBuilder(Math.min(s.length(), 1200));
+        for (int i = 0; i < s.length() && sb.length() < 1200; i++) {
             char c = s.charAt(i);
             if (c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t') {
                 sb.append(' ');

@@ -39,6 +39,10 @@ public class mainService extends Service {
     static String TAG = "mainServiceClass";
     private static final long HEALTH_CHECK_MS = 15000L;
     private static final long WATCHDOG_INTERVAL_MS = 60000L;
+    // [FIX v18] constante litterale (et pas PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED,
+    // ajoutee en API 23) : evite un NoSuchFieldError sur Android 5.x (minSdk 21).
+    private static final String ACTION_DEVICE_IDLE =
+            "android.os.action.DEVICE_IDLE_MODE_CHANGED";
     private static final int WATCHDOG_REQUEST_CODE = 4242;
     private static final int TASK_REMOVED_REQUEST_CODE = 4243;
 
@@ -54,6 +58,9 @@ public class mainService extends Service {
     private final Runnable healthCheck = new Runnable() {
         @Override
         public void run() {
+            // [FIX v18] re-affirme les verrous a chaque cycle de sante (au cas ou
+            // une ROM les aurait relaches) et met a jour l'etat pour le Diag.
+            acquireConnectivityLocks();
             ensureClient();
             if (healthHandler != null) {
                 healthHandler.postDelayed(this, HEALTH_CHECK_MS);
@@ -80,23 +87,53 @@ public class mainService extends Service {
             wakeReceiver = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context context, Intent intent) {
-                    Log.d(TAG, "wake event: " + (intent == null ? "" : intent.getAction()));
-                    TcpClient.trace(mainService.this, "wake");
+                    String action = intent == null ? "" : String.valueOf(intent.getAction());
+                    Log.d(TAG, "wake event: " + action);
+                    boolean screenOff = Intent.ACTION_SCREEN_OFF.equals(action);
+                    boolean idleChanged = ACTION_DEVICE_IDLE.equals(action);
+                    boolean inDoze = false;
+                    if (screenOff) {
+                        TcpClient.trace(mainService.this, "scr_off");
+                    } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                        TcpClient.trace(mainService.this, "scr_on");
+                    } else if (idleChanged) {
+                        try {
+                            PowerManager pm =
+                                    (PowerManager) getSystemService(Context.POWER_SERVICE);
+                            inDoze = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                                    && pm != null && pm.isDeviceIdleMode();
+                        } catch (Throwable ignored) {
+                        }
+                        TcpClient.trace(mainService.this, inDoze ? "doze_on" : "doze_off");
+                    } else {
+                        TcpClient.trace(mainService.this, "wake");
+                    }
+                    // [FIX v18] ecran eteint : reacquerir CPU/Wi-Fi et envoyer un
+                    // pong immediat pour maintenir la NAT/radio actives avant que
+                    // la ROM n'entre en veille (sans fermer une session etablie).
+                    acquireConnectivityLocks();
                     ensureClient();
-                    // [FIX v8] ecran rallume / deverrouille / chargeur : relance
-                    // immediatement une reconnexion en attente de backoff au lieu
-                    // d'attendre le prochain cycle (jusqu'a 30 s).
                     if (tcpClient != null) {
-                        tcpClient.wakeNow();
+                        if (screenOff) {
+                            tcpClient.sendPongNow("scr_off");
+                        } else if (!idleChanged || !inDoze) {
+                            // [FIX v8] ecran rallume / deverrouille / chargeur /
+                            // sortie de Doze : relance immediatement une reconnexion
+                            // en attente de backoff au lieu d'attendre le cycle.
+                            tcpClient.wakeNow();
+                        }
                     }
                     scheduleWatchdog(getApplicationContext());
                 }
             };
             IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_SCREEN_OFF);
             filter.addAction(Intent.ACTION_SCREEN_ON);
             filter.addAction(Intent.ACTION_USER_PRESENT);
             filter.addAction(Intent.ACTION_POWER_CONNECTED);
             filter.addAction(Intent.ACTION_POWER_DISCONNECTED);
+            // [FIX v18] changement de mode Doze (API 23+) : trace doze_on/doze_off.
+            filter.addAction(ACTION_DEVICE_IDLE);
             ContextCompat.registerReceiver(this, wakeReceiver, filter,
                     ContextCompat.RECEIVER_NOT_EXPORTED);
         } catch (Throwable t) {
