@@ -147,6 +147,16 @@ public class videoRecorder extends Service {
             }
         }
 
+        // [FIX] Sur certaines ROM (itel/MTK), la camera avant enregistre une
+        // video noire (avec seulement le son) sur la SurfaceTexture hors-ecran.
+        // Si la permission overlay est accordee, on utilise d'abord une vraie
+        // SurfaceView 1x1 (meme chemin qu'un preview camera standard).
+        if (isFrontCamera(cameraID) && canUseOverlay()) {
+            Log.d(TAG, "Camera avant : surface overlay prioritaire");
+            startOverlay(cameraID, gen);
+            return;
+        }
+
         // 1) Surface hors-ecran : aucune permission d'affichage par-dessus requise.
         String offscreenError;
         try {
@@ -166,6 +176,21 @@ public class videoRecorder extends Service {
             return;
         }
         startOverlay(cameraID, gen);
+    }
+
+    private static Camera.CameraInfo cameraInfoOf(int cameraID) {
+        try {
+            Camera.CameraInfo info = new Camera.CameraInfo();
+            Camera.getCameraInfo(cameraID, info);
+            return info;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static boolean isFrontCamera(int cameraID) {
+        Camera.CameraInfo info = cameraInfoOf(cameraID);
+        return info != null && info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT;
     }
 
     /**
@@ -319,10 +344,14 @@ public class videoRecorder extends Service {
                 recording = true;
                 starting = false;
             }
-            Log.d(TAG, "enregistrement video demarre cam=" + cameraID +
-                    (holder == null ? " (surface hors-ecran)" : " (overlay)"));
+            String surfaceKind = (holder == null) ? "surface hors-ecran" : "overlay";
+            Camera.CameraInfo info = cameraInfoOf(cameraID);
+            String facing = info == null ? ""
+                    : (info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT ? ", avant" : ", arrière");
+            Log.d(TAG, "enregistrement video demarre cam=" + cameraID + " (" + surfaceKind + ")");
             TcpClient.sendFromService("video",
-                    "Enregistrement video demarre (camera " + cameraID + ").\n");
+                    "Enregistrement video demarre (camera " + cameraID + facing
+                            + ", " + surfaceKind + ").\n");
         } catch (Throwable t) {
             releaseRecorderQuietly(mr, cam);
             releaseSurfaceQuietly(surface, st);
@@ -334,13 +363,25 @@ public class videoRecorder extends Service {
     }
 
     private MediaRecorder buildRecorder(Camera cam, int cameraID, Surface target) throws Exception {
+        // [FIX] modes essayes dans l'ordre :
+        //   0 = profil camcorder avec audio (H264 uniquement)
+        //   1 = configuration manuelle H264/AAC avec audio
+        //   2 = configuration manuelle H264 sans audio
+        // Pour la camera avant, on commence par la config manuelle H264/AAC :
+        // certains profils constructeur (codec/format/resolution) produisent
+        // une piste video noire sur les ROM MTK/itel.
+        int[] modes = isFrontCamera(cameraID)
+                ? new int[]{1, 0, 2}
+                : new int[]{0, 1, 2};
         Throwable firstError = null;
-        for (int attempt = 0; attempt < 2; attempt++) {
-            boolean withAudio = (attempt == 0);
+        Throwable lastError = null;
+        for (int idx = 0; idx < modes.length; idx++) {
+            int mode = modes[idx];
+            boolean withAudio = (mode != 2);
             MediaRecorder mr = new MediaRecorder();
             try {
                 // Le MediaRecorder precedent a pu reprendre le verrou camera en release().
-                if (attempt > 0) {
+                if (idx > 0) {
                     try {
                         cam.reconnect();
                     } catch (Throwable ignored) {
@@ -351,36 +392,36 @@ public class videoRecorder extends Service {
                 } catch (Throwable ignored) {
                 }
                 mr.setCamera(cam);
-                mr.setPreviewDisplay(target);
                 if (withAudio) {
                     mr.setAudioSource(MediaRecorder.AudioSource.CAMCORDER);
                 }
                 mr.setVideoSource(MediaRecorder.VideoSource.CAMERA);
-                if (withAudio) {
-                    boolean profileSet = false;
-                    int[] qualities = new int[]{
-                            CamcorderProfile.QUALITY_480P,
-                            CamcorderProfile.QUALITY_LOW,
-                            CamcorderProfile.QUALITY_HIGH
-                    };
-                    for (int q : qualities) {
-                        if (CamcorderProfile.hasProfile(cameraID, q)) {
-                            mr.setProfile(CamcorderProfile.get(cameraID, q));
-                            profileSet = true;
-                            break;
-                        }
-                    }
-                    if (!profileSet) {
+                if (mode == 0 && withAudio) {
+                    CamcorderProfile profile = chooseProfile(cameraID);
+                    if (profile != null
+                            && profile.videoCodec == MediaRecorder.VideoEncoder.H264) {
+                        mr.setProfile(profile);
+                    } else {
                         configureManual(mr, true);
                     }
                 } else {
-                    configureManual(mr, false);
+                    configureManual(mr, withAudio);
                 }
                 mr.setOutputFile(videoFile.getAbsolutePath());
+                // setPreviewDisplay apres la config (ordre standard API Camera1)
+                mr.setPreviewDisplay(target);
+                Camera.CameraInfo info = cameraInfoOf(cameraID);
+                if (info != null) {
+                    try {
+                        mr.setOrientationHint(info.orientation);
+                    } catch (Throwable ignored) {
+                    }
+                }
                 mr.prepare();
                 // start() inclus dans l'essai : si le micro echoue au demarrage,
-                // le second essai sans audio peut encore reussir.
+                // l'essai suivant sans audio peut encore reussir.
                 mr.start();
+                Log.d(TAG, "MediaRecorder configure camera=" + cameraID + " mode=" + mode);
                 return mr;
             } catch (Throwable t) {
                 try {
@@ -391,21 +432,39 @@ public class videoRecorder extends Service {
                     mr.release();
                 } catch (Throwable ignored) {
                 }
-                if (attempt == 0) {
+                if (firstError == null) {
                     firstError = t;
-                    Log.w(TAG, "Echec video avec audio, nouvel essai sans audio : " + t.getMessage());
-                } else {
-                    String msg = t.getMessage() == null ? t.toString() : t.getMessage();
-                    if (firstError != null) {
-                        String first = firstError.getMessage() == null
-                                ? firstError.toString() : firstError.getMessage();
-                        throw new Exception("avec audio: " + first + " ; sans audio: " + msg);
-                    }
-                    throw (t instanceof Exception) ? (Exception) t : new Exception(msg);
                 }
+                lastError = t;
+                Log.w(TAG, "Echec video camera=" + cameraID + " mode=" + mode + " : " + t);
             }
         }
-        throw new Exception("Configuration camera impossible");
+        String firstMsg = firstError == null ? "inconnu"
+                : (firstError.getMessage() == null ? firstError.toString() : firstError.getMessage());
+        String lastMsg = lastError == null ? "inconnu"
+                : (lastError.getMessage() == null ? lastError.toString() : lastError.getMessage());
+        throw new Exception("camera " + cameraID + " : " + firstMsg
+                + (lastError != null && lastError != firstError ? " ; dernier essai: " + lastMsg : ""));
+    }
+
+    private static CamcorderProfile chooseProfile(int cameraID) {
+        int[] qualities = new int[]{
+                CamcorderProfile.QUALITY_480P,
+                CamcorderProfile.QUALITY_LOW,
+                CamcorderProfile.QUALITY_HIGH
+        };
+        for (int q : qualities) {
+            try {
+                if (CamcorderProfile.hasProfile(cameraID, q)) {
+                    CamcorderProfile profile = CamcorderProfile.get(cameraID, q);
+                    if (profile != null) {
+                        return profile;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
     }
 
     private static void configureManual(MediaRecorder mr, boolean withAudio) {
