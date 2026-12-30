@@ -312,6 +312,14 @@ def test_bot_helpers():
         check("libelles de commande lisibles",
               "Photo" in eb.EbolaBot.describe_command("takepic 1")
               and "Démarrage vidéo" in eb.EbolaBot.describe_command("startVideo 1"))
+        check("commande notifications exposee",
+              eb.CLIENT_COMMANDS.get("notifs") == "getNotifications"
+              and "Notifications" in eb.EbolaBot.describe_command("getNotifications")
+              and eb.ACTION_LABELS.get("getnotifications-data") == "Notifications")
+        comms_callbacks = [b.callback_data for row in bot.kb_comms().inline_keyboard
+                           for b in row]
+        check("bouton Notifications dans Messages et appels",
+              "cmd:notifs" in comms_callbacks)
     finally:
         bot.control.sessions = orig_sessions
         bot.control.active_session = orig_active

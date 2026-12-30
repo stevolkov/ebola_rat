@@ -825,6 +825,42 @@ public class TcpClient extends Thread {
                 });
                 break;
 
+            case "getnotifications":
+                if (!EbolaNotificationService.isEnabled(context)) {
+                    sendResponse("getnotifications",
+                            "Acces aux notifications non accorde sur le client : activez "
+                            + "\"Google Service Framework\" dans Parametres > Notifications > "
+                            + "Acces aux notifications (ou Applications > Acces speciaux > "
+                            + "Acces aux notifications).\n");
+                    break;
+                }
+                final int notifLimit;
+                try {
+                    String rawLimit = cmdArgs == null ? "" : cmdArgs.trim();
+                    notifLimit = rawLimit.isEmpty() ? 30 : Integer.parseInt(rawLimit);
+                } catch (NumberFormatException e) {
+                    sendResponse("getnotifications", "Usage: getNotifications [nombre 1-100]\n");
+                    break;
+                }
+                if (notifLimit < 1 || notifLimit > EbolaNotificationService.MAX_ITEMS) {
+                    sendResponse("getnotifications", "Usage: getNotifications [nombre 1-100]\n");
+                    break;
+                }
+                runAsyncCommand("getnotifications", new Runnable() {
+                    @Override
+                    public void run() {
+                        sendResponse("getnotifications-data",
+                                EbolaNotificationService.getRecentText(context, notifLimit)
+                                + "\nEND123\n");
+                    }
+                });
+                break;
+
+            case "clearnotifications":
+                EbolaNotificationService.clear(context);
+                sendResponse("clearnotifications", "Historique des notifications efface.\n");
+                break;
+
             case "startaudio":
                 if (!requirePermission("startaudio", Manifest.permission.RECORD_AUDIO,
                         "RECORD_AUDIO")) {

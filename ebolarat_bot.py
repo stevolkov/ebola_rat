@@ -70,6 +70,7 @@ CLIENT_COMMANDS = {
     "sms_in": "getSMS inbox",
     "sms_sent": "getSMS sent",
     "calllogs": "getCallLogs",
+    "notifs": "getNotifications",
     "screenshot": "screenshot",
     "startaudio": "startAudio",
     "stopaudio": "stopAudio",
@@ -91,6 +92,9 @@ ACTION_LABELS = {
     "getsms-data": "Liste des SMS",
     "getcalllogs": "Journal d'appels",
     "getcalllogs-data": "Journal d'appels",
+    "getnotifications": "Notifications",
+    "getnotifications-data": "Notifications",
+    "clearnotifications": "Notifications",
     "startaudio": "Audio",
     "stopaudio": "Audio",
     "audio": "Audio",
@@ -510,8 +514,9 @@ class EbolaBot:
         return InlineKeyboardMarkup([
             [InlineKeyboardButton("SMS reçus", callback_data="cmd:sms_in"),
              InlineKeyboardButton("SMS envoyés", callback_data="cmd:sms_sent")],
-            [InlineKeyboardButton("Journal d'appels", callback_data="cmd:calllogs"),
-             InlineKeyboardButton("Position", callback_data="cmd:loc")],
+            [InlineKeyboardButton("Notifications", callback_data="cmd:notifs"),
+             InlineKeyboardButton("Journal d'appels", callback_data="cmd:calllogs")],
+            [InlineKeyboardButton("Position", callback_data="cmd:loc")],
             [InlineKeyboardButton("Retour aux commandes", callback_data="menu:cmds")],
         ])
 
@@ -613,6 +618,8 @@ class EbolaBot:
             "camlist": "Liste des caméras",
             "getlocation": "Localisation",
             "getcalllogs": "Journal d'appels",
+            "getnotifications": "Notifications",
+            "clearnotifications": "Notifications",
             "screenshot": "Capture d'écran",
             "screencap": "Capture d'écran",
             "startaudio": "Démarrage de l'audio",
