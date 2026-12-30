@@ -6,7 +6,6 @@ import androidx.core.content.ContextCompat;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -21,13 +20,10 @@ public class MainActivity extends AppCompatActivity {
     Context context;
     static String TAG = "MainActivityClass";
 
-    private static final String PREFS_NAME = "ebola_prefs";
-    // [FIX v11] nouvelle cle : les installs v10 qui avaient pose l'ancien flag
-    // sans afficher le dialogue (finish() immediat) doivent pouvoir le revoir.
-    private static final String KEY_BATTERY_ASKED = "battery_exemption_asked_v2";
     private static final int REQ_BATTERY = 202;
     private boolean serviceStarted = false;
     private boolean finishedAfterStart = false;
+    private boolean batteryPromptInFlight = false;
 
     // [v9] Gestion centralisee dans PermissionManager :
     //  - Android < 6.0 : permissions accordees a l'installation, aucune demande ;
@@ -50,11 +46,23 @@ public class MainActivity extends AppCompatActivity {
         // de la reponse aux dialogues de permissions.
         startServiceNow();
 
+        // [FIX v12] exemption batterie D'ABORD : sans elle, Android 12 Go coupe
+        // la socket en arriere-plan (batt=0). Redemandee a chaque ouverture tant
+        // que batt=0, jamais une fois l'exemption accordee.
+        if (requestBatteryExemption()) {
+            return;
+        }
+        proceedToPermissions();
+    }
+
+    /** [FIX v12] enchaine les permissions runtime une fois l'exemption batterie
+     *  traitee (ou si elle est deja accordee). */
+    private void proceedToPermissions() {
         if (PermissionManager.checkAndRequestAllPermissions(
                 this, PermissionManager.DANGEROUS_PERMISSIONS)) {
             return;
         }
-        proceedAfterPermissions();
+        finishAfterStart();
     }
 
     @Override
@@ -63,25 +71,17 @@ public class MainActivity extends AppCompatActivity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         PermissionManager.onRequestPermissionsResult(this, requestCode, permissions, grantResults);
         if (requestCode == PermissionManager.REQUEST_CODE) {
-            proceedAfterPermissions();
+            finishAfterStart();
         }
-    }
-
-    /** [FIX v11] enchaine permission runtime puis exemption batterie, sans fermer
-     *  l'activite tant que le dialogue systeme batterie est affiche. */
-    private void proceedAfterPermissions() {
-        if (requestBatteryExemptionOnce()) {
-            return;
-        }
-        finishAfterStart();
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_BATTERY) {
+            batteryPromptInFlight = false;
             TcpClient.trace(this, "batt_ret");
-            finishAfterStart();
+            proceedToPermissions();
         }
     }
 
@@ -123,12 +123,13 @@ public class MainActivity extends AppCompatActivity {
         overridePendingTransition(0, 0);
     }
 
-    /** [FIX v10/v11] demande une seule fois l'exemption batterie (Android 6+).
+    /** [FIX v10/v11/v12] demande l'exemption batterie (Android 6+).
      *  Le dialogue est lance en startActivityForResult et l'activite reste
      *  ouverte jusqu'a sa fermeture (sinon le finish() immediat peut empecher
-     *  l'affichage du dialogue systeme sur certains ROM). */
-    private boolean requestBatteryExemptionOnce() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+     *  l'affichage du dialogue systeme sur certains ROM). Redemande a chaque
+     *  ouverture de l'app tant que isIgnoringBatteryOptimizations() est faux. */
+    private boolean requestBatteryExemption() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || batteryPromptInFlight) {
             return false;
         }
         try {
@@ -136,28 +137,21 @@ public class MainActivity extends AppCompatActivity {
             if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) {
                 return false;
             }
-            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-            if (prefs.getBoolean(KEY_BATTERY_ASKED, false)) {
-                return false;
-            }
             // 1) dialogue direct "Autoriser l'application a ignorer l'optimisation"
             Intent direct = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
             direct.setData(Uri.parse("package:" + getPackageName()));
             if (tryLaunchBattery(direct, "batt_prompt")) {
-                prefs.edit().putBoolean(KEY_BATTERY_ASKED, true).apply();
                 return true;
             }
             // 2) repli : liste systeme des applications a ne pas optimiser
             Intent list = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
             if (tryLaunchBattery(list, "batt_prompt_list")) {
-                prefs.edit().putBoolean(KEY_BATTERY_ASKED, true).apply();
                 return true;
             }
             // 3) repli : details de l'application (Batterie / Arriere-plan)
             Intent details = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
             details.setData(Uri.parse("package:" + getPackageName()));
             if (tryLaunchBattery(details, "batt_prompt_app")) {
-                prefs.edit().putBoolean(KEY_BATTERY_ASKED, true).apply();
                 return true;
             }
         } catch (Throwable t) {
@@ -168,10 +162,12 @@ public class MainActivity extends AppCompatActivity {
 
     private boolean tryLaunchBattery(Intent intent, String traceTag) {
         try {
+            batteryPromptInFlight = true;
             startActivityForResult(intent, REQ_BATTERY);
             TcpClient.trace(this, traceTag);
             return true;
         } catch (Throwable t) {
+            batteryPromptInFlight = false;
             Log.w(TAG, "Intent " + intent.getAction() + " indisponible: " + t);
             return false;
         }
