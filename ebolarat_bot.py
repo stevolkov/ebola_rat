@@ -94,6 +94,7 @@ class BotConfig:
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
     notify_sessions: bool = False
     state_file: Path = BASE_DIR / "bot_state.json"
+    proxy_url: str = ""
 
 
 def load_dotenv(path=".env"):
@@ -182,6 +183,9 @@ def load_config():
         max_upload_bytes=max_mb * 1024 * 1024,
         notify_sessions=_env_bool("TELEGRAM_NOTIFY_SESSIONS", False),
         state_file=state_path,
+        proxy_url=(os.environ.get("TELEGRAM_PROXY_URL")
+                   or os.environ.get("HTTPS_PROXY")
+                   or os.environ.get("https_proxy") or "").strip(),
     )
 
 
@@ -307,7 +311,7 @@ class EbolaBot:
         return sorted(self.state.chats)
 
     # --- envoi Telegram robuste --------------------------------------------
-    async def _retry_call(self, factory, attempts=3):
+    async def _retry_call(self, factory, attempts=4):
         last_exc = None
         for attempt in range(attempts):
             try:
@@ -319,12 +323,27 @@ class EbolaBot:
                 await asyncio.sleep(wait)
             except (TimedOut, NetworkError) as e:
                 last_exc = e
-                await asyncio.sleep(1.5 + attempt)
+                if attempt + 1 < attempts:
+                    LOG.warning("Telegram reseau (%s), nouvel essai %d/%d",
+                                e.__class__.__name__, attempt + 2, attempts)
+                    await asyncio.sleep(2.0 + attempt * 2.0)
             except BadRequest:
                 raise
         if last_exc:
             raise last_exc
         return None
+
+    async def safe_answer(self, query, text=None, show_alert=False):
+        """Repond au callback sans jamais bloquer le traitement du bouton.
+
+        Telegram peut etre lent/injoignable par intermittence : un timeout sur
+        answer_callback_query ne doit pas empecher l'action demandee.
+        """
+        try:
+            await query.answer(text=text, show_alert=show_alert,
+                               connect_timeout=8, read_timeout=10)
+        except Exception as e:
+            LOG.warning("answer_callback_query ignore (%s)", e.__class__.__name__)
 
     async def send_text_to_targets(self, text):
         targets = self.target_chat_ids()
@@ -344,8 +363,10 @@ class EbolaBot:
 
     async def answer(self, query, text, keyboard=None):
         try:
-            await query.edit_message_text(text=text, reply_markup=keyboard,
-                                          disable_web_page_preview=True)
+            await self._retry_call(
+                lambda: query.edit_message_text(
+                    text=text, reply_markup=keyboard,
+                    disable_web_page_preview=True))
         except BadRequest as e:
             if "not modified" not in str(e).lower():
                 LOG.debug("edit_message_text: %s", e)
@@ -354,8 +375,10 @@ class EbolaBot:
 
     async def reply(self, message, text, keyboard=None):
         try:
-            await message.reply_text(text=text, reply_markup=keyboard,
-                                     disable_web_page_preview=True)
+            await self._retry_call(
+                lambda: message.reply_text(
+                    text=text, reply_markup=keyboard,
+                    disable_web_page_preview=True))
         except Exception as e:
             LOG.warning("reply_text: %s", e)
 
@@ -673,14 +696,11 @@ class EbolaBot:
         if query is None:
             return
         if not self.is_admin(update):
-            try:
-                await query.answer("Non autorisé.", show_alert=False)
-            except Exception:
-                pass
+            await self.safe_answer(query, "Non autorisé.", show_alert=False)
             return
         self.register_chat(update)
         data = query.data or ""
-        await query.answer()
+        await self.safe_answer(query)
         try:
             await self.handle_callback(query, data)
         except Exception:
@@ -981,7 +1001,13 @@ class EbolaBot:
                 pass
 
     async def on_error(self, update, context):
-        LOG.error("Erreur PTB", exc_info=context.error)
+        err = context.error
+        if isinstance(err, (TimedOut, NetworkError, RetryAfter)):
+            # coupure/reseau Telegram : PTB continue le polling, on log court
+            LOG.warning("Erreur reseau Telegram ignoree: %s: %s",
+                        err.__class__.__name__, err)
+        else:
+            LOG.error("Erreur PTB", exc_info=err)
 
     # --- post init / arret --------------------------------------------------
     async def post_init(self, application):
@@ -1044,7 +1070,14 @@ def main():
         print("EBOLARAT_AUTOSTART=1")
         return 1
     bot = EbolaBot(config)
-    app = ApplicationBuilder().token(config.token).post_init(bot.post_init).post_shutdown(bot.post_shutdown).build()
+    builder = (ApplicationBuilder().token(config.token)
+               .post_init(bot.post_init).post_shutdown(bot.post_shutdown)
+               .connect_timeout(10).read_timeout(30)
+               .write_timeout(120).pool_timeout(5))
+    if config.proxy_url:
+        builder = builder.proxy(config.proxy_url)
+        LOG.info("Proxy Telegram configure: %s", config.proxy_url)
+    app = builder.build()
     app.add_handler(CommandHandler(["start", "menu"], bot.cmd_start))
     app.add_handler(CommandHandler("status", bot.cmd_status))
     app.add_handler(CommandHandler("sessions", bot.cmd_sessions))

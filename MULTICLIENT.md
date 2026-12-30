@@ -567,6 +567,11 @@ Le bot Telegram remplace le CLI pour piloter le serveur et les clients à distan
    commande de réassemblage dans la légende. Le fichier complet reste dans
    `Dumps/`.
 
+Réseau : si `api.telegram.org` est lent/bloqué (fréquent sans VPN), définir
+`TELEGRAM_PROXY_URL` (ex. `http://127.0.0.1:7890` ou `socks5://127.0.0.1:1080`).
+Les timeouts réseau (`TimedOut`, `NetworkError`) sont retentés et un timeout sur
+`answer_callback_query` n'annule plus l'action du bouton.
+
 Sécurité : allowlist stricte `TELEGRAM_ADMIN_IDS`, vérification de `from.id` sur
 chaque message/clic, token uniquement en variable d'environnement/`.env` non
 commité, journalisation des actions. `TELEGRAM_NOTIFY_SESSIONS=1` active les
