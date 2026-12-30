@@ -331,10 +331,15 @@ def test_bot_async_events():
     sent = []
 
     edited = []
+    locations = []
 
     class FakeTelegramBot:
         async def send_message(self, **kwargs):
             sent.append(("msg", kwargs.get("chat_id"), kwargs.get("text")))
+
+        async def send_location(self, **kwargs):
+            locations.append((kwargs.get("chat_id"), kwargs.get("latitude"), kwargs.get("longitude")))
+            return True
 
         async def edit_message_text(self, **kwargs):
             edited.append((kwargs.get("chat_id"), kwargs.get("message_id"), kwargs.get("text")))
@@ -365,6 +370,12 @@ def test_bot_async_events():
         check("reponse texte envoyee au chat notifie",
               any(cid == 42 and "hello from client" in (txt or "") for _, cid, txt in sent))
 
+        sent.clear()
+        await bot.handle_event({"type": "response", "session": FakeSession(),
+                                "action": "getlocation-result",
+                                "text": "Localisation (position fraiche)\nLatitude : 3.848\nLongitude : 11.5021"})
+        check("position envoyee comme epingle Telegram",
+              locations and locations[-1] == (42, 3.848, 11.5021), locations)
         sent.clear()
         tmp = tempfile.mkdtemp(prefix="ebola_bot_evt_")
         try:

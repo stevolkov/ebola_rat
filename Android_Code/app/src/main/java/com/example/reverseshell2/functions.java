@@ -137,79 +137,243 @@ public class functions {
         }
     }
 
+    // [FIX] Informations SIM reelles et multi-SIM. Certains champs (numero,
+    // ICCID, IMSI, IMEI) sont proteges par Android 10+ / l'operateur et ne
+    // peuvent pas etre lus par une application normale : on l'indique clairement
+    // au lieu d'afficher un faux "inconnu".
+    private interface FieldGetter {
+        String get() throws Throwable;
+    }
+
+    private static void appendField(StringBuilder sb, String label, FieldGetter getter) {
+        String value;
+        try {
+            String raw = getter.get();
+            value = (raw == null || raw.trim().isEmpty())
+                    ? "non fourni par Android / l'operateur" : raw.trim();
+        } catch (Throwable t) {
+            value = "indisponible (" + t.getClass().getSimpleName() + ")";
+        }
+        sb.append(label).append(" : ").append(value).append("\n");
+    }
+
+    private static String simStateName(int state) {
+        switch (state) {
+            case TelephonyManager.SIM_STATE_ABSENT: return "absente";
+            case TelephonyManager.SIM_STATE_PIN_REQUIRED: return "PIN requis";
+            case TelephonyManager.SIM_STATE_PUK_REQUIRED: return "PUK requis";
+            case TelephonyManager.SIM_STATE_NETWORK_LOCKED: return "verrouillee reseau";
+            case TelephonyManager.SIM_STATE_READY: return "prete";
+            case TelephonyManager.SIM_STATE_NOT_READY: return "non prete";
+            case TelephonyManager.SIM_STATE_PERM_DISABLED: return "desactivee (permission)";
+            case TelephonyManager.SIM_STATE_CARD_IO_ERROR: return "erreur carte";
+            case TelephonyManager.SIM_STATE_CARD_RESTRICTED: return "carte restreinte";
+            case TelephonyManager.SIM_STATE_UNKNOWN:
+            default: return "inconnu (" + state + ")";
+        }
+    }
+
+    private static String callStateName(int state) {
+        switch (state) {
+            case TelephonyManager.CALL_STATE_IDLE: return "au repos";
+            case TelephonyManager.CALL_STATE_RINGING: return "sonnerie";
+            case TelephonyManager.CALL_STATE_OFFHOOK: return "en communication";
+            default: return "inconnu (" + state + ")";
+        }
+    }
+
+    private static String networkTypeName(int type) {
+        switch (type) {
+            case TelephonyManager.NETWORK_TYPE_EDGE: return "EDGE (2G)";
+            case TelephonyManager.NETWORK_TYPE_GPRS: return "GPRS (2G)";
+            case TelephonyManager.NETWORK_TYPE_CDMA: return "CDMA";
+            case TelephonyManager.NETWORK_TYPE_1xRTT: return "1xRTT";
+            case TelephonyManager.NETWORK_TYPE_IDEN: return "iDEN";
+            case TelephonyManager.NETWORK_TYPE_UMTS: return "UMTS (3G)";
+            case TelephonyManager.NETWORK_TYPE_EVDO_0: return "EVDO 0";
+            case TelephonyManager.NETWORK_TYPE_EVDO_A: return "EVDO A";
+            case TelephonyManager.NETWORK_TYPE_HSDPA: return "HSDPA (3G+)";
+            case TelephonyManager.NETWORK_TYPE_HSUPA: return "HSUPA (3G+)";
+            case TelephonyManager.NETWORK_TYPE_HSPA: return "HSPA (3G+)";
+            case TelephonyManager.NETWORK_TYPE_EVDO_B: return "EVDO B";
+            case TelephonyManager.NETWORK_TYPE_EHRPD: return "eHRPD";
+            case TelephonyManager.NETWORK_TYPE_HSPAP: return "HSPA+";
+            case TelephonyManager.NETWORK_TYPE_LTE: return "LTE (4G)";
+            case TelephonyManager.NETWORK_TYPE_NR: return "NR (5G)";
+            case TelephonyManager.NETWORK_TYPE_GSM: return "GSM (2G)";
+            case TelephonyManager.NETWORK_TYPE_UNKNOWN:
+            default: return "inconnu (" + type + ")";
+        }
+    }
+
+    private static String mccMnc(SubscriptionInfo info, TelephonyManager tm) {
+        try {
+            String op = tm.getSimOperator();
+            if (op != null && op.length() >= 5) {
+                return op.substring(0, 3) + " / " + op.substring(3);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                String mcc = info.getMccString();
+                String mnc = info.getMncString();
+                if (mcc != null && mnc != null) {
+                    return mcc + " / " + mnc;
+                }
+            }
+            return info.getMcc() + " / " + info.getMnc();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static String numberField(SubscriptionInfo info, TelephonyManager tm) {
+        try {
+            if (info != null) {
+                String number = info.getNumber();
+                if (number != null && !number.trim().isEmpty()) {
+                    return number;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return tm.getLine1Number();
+    }
+
+    private static String iccidField(SubscriptionInfo info, TelephonyManager tm) {
+        try {
+            if (info != null) {
+                String icc = info.getIccId();
+                if (icc != null && !icc.trim().isEmpty()) {
+                    return icc;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return tm.getSimSerialNumber();
+    }
+
+    private static void appendSimBlock(StringBuilder out, TelephonyManager phoneMgr,
+                                       SubscriptionInfo info, int index) {
+        int subId = info.getSubscriptionId();
+        TelephonyManager selected = phoneMgr;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                selected = phoneMgr.createForSubscriptionId(subId);
+            } catch (Throwable t) {
+                selected = phoneMgr;
+            }
+        }
+        final TelephonyManager tm = selected;
+        out.append("SIM ").append(index).append(" ----------------------------\n");
+        appendField(out, "Emplacement / Sub ID",
+                () -> info.getSimSlotIndex() + " / " + subId);
+        appendField(out, "Operateur SIM", () -> {
+            CharSequence carrier = info.getCarrierName();
+            if (carrier != null && carrier.length() > 0) {
+                return carrier.toString();
+            }
+            return tm.getSimOperatorName();
+        });
+        appendField(out, "Nom affiche", () -> {
+            CharSequence name = info.getDisplayName();
+            return name == null ? null : name.toString();
+        });
+        appendField(out, "Pays SIM (ISO)", () -> info.getCountryIso());
+        appendField(out, "MCC / MNC", () -> mccMnc(info, tm));
+        appendField(out, "Operateur reseau", () -> tm.getNetworkOperatorName());
+        appendField(out, "Code reseau (MCC+MNC)", () -> tm.getNetworkOperator());
+        appendField(out, "Pays reseau (ISO)", () -> tm.getNetworkCountryIso());
+        appendField(out, "Type de reseau", () -> networkTypeName(tm.getNetworkType()));
+        appendField(out, "Itinerance", () -> tm.isNetworkRoaming() ? "oui" : "non");
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            appendField(out, "Itinerance donnees",
+                    () -> info.getDataRoaming() == 1 ? "oui" : "non");
+        }
+        appendField(out, "Etat SIM", () -> simStateName(tm.getSimState()));
+        appendField(out, "Etat appels", () -> callStateName(tm.getCallState()));
+        appendField(out, "Numero de telephone", () -> numberField(info, tm));
+        appendField(out, "ICCID (numero de serie SIM)", () -> iccidField(info, tm));
+        appendField(out, "IMSI (abonne)", () -> tm.getSubscriberId());
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            appendField(out, "IMEI", () -> tm.getImei());
+            appendField(out, "MEID", () -> tm.getMeid());
+        } else {
+            appendField(out, "IMEI / ID appareil", () -> tm.getDeviceId());
+        }
+        out.append("\n");
+    }
+
+    private static void appendDefaultSimBlock(StringBuilder out, TelephonyManager tm) {
+        appendField(out, "Operateur SIM", () -> tm.getSimOperatorName());
+        appendField(out, "MCC / MNC", () -> {
+            String op = tm.getSimOperator();
+            if (op != null && op.length() >= 5) {
+                return op.substring(0, 3) + " / " + op.substring(3);
+            }
+            return op;
+        });
+        appendField(out, "Pays SIM (ISO)", () -> tm.getSimCountryIso());
+        appendField(out, "Operateur reseau", () -> tm.getNetworkOperatorName());
+        appendField(out, "Code reseau (MCC+MNC)", () -> tm.getNetworkOperator());
+        appendField(out, "Pays reseau (ISO)", () -> tm.getNetworkCountryIso());
+        appendField(out, "Type de reseau", () -> networkTypeName(tm.getNetworkType()));
+        appendField(out, "Itinerance", () -> tm.isNetworkRoaming() ? "oui" : "non");
+        appendField(out, "Etat SIM", () -> simStateName(tm.getSimState()));
+        appendField(out, "Etat appels", () -> callStateName(tm.getCallState()));
+        appendField(out, "Numero de telephone", () -> tm.getLine1Number());
+        appendField(out, "ICCID (numero de serie SIM)", () -> tm.getSimSerialNumber());
+        appendField(out, "IMSI (abonne)", () -> tm.getSubscriberId());
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            appendField(out, "IMEI", () -> tm.getImei());
+            appendField(out, "MEID", () -> tm.getMeid());
+        } else {
+            appendField(out, "IMEI / ID appareil", () -> tm.getDeviceId());
+        }
+    }
+
     public String getPhoneNumber(Context context) {
-        // [FIX] version headless : plus de SubscriptionManager.from(activity) sur une
-        // Activity null (NPE sur API >= 24) et utilisation du vrai subId de chaque SIM.
         try {
             TelephonyManager phoneMgr = (TelephonyManager) context.getSystemService(Context.TELEPHONY_SERVICE);
             if (phoneMgr == null) {
                 return "Telephonie indisponible sur cet appareil.\n";
             }
-
+            StringBuilder out = new StringBuilder();
+            boolean sawSim = false;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
-                SubscriptionManager sm = SubscriptionManager.from(context);
-                List<SubscriptionInfo> infos = null;
                 try {
-                    infos = sm.getActiveSubscriptionInfoList();
+                    SubscriptionManager sm = SubscriptionManager.from(context);
+                    List<SubscriptionInfo> infos = sm.getActiveSubscriptionInfoList();
+                    if (infos != null && !infos.isEmpty()) {
+                        int index = 1;
+                        for (SubscriptionInfo info : infos) {
+                            sawSim = true;
+                            appendSimBlock(out, phoneMgr, info, index++);
+                        }
+                    }
                 } catch (SecurityException se) {
                     return "Permission READ_PHONE_STATE refusee pour lire les SIM.\n";
-                } catch (Exception e) {
-                    return "Impossible de lire les SIM : " + e.getMessage() + "\n";
+                } catch (Throwable e) {
+                    out.append("Lecture SubscriptionManager impossible : ")
+                            .append(e.getClass().getSimpleName()).append("\n");
                 }
-                if (infos == null || infos.isEmpty()) {
-                    return "Aucune SIM active detectee.\n";
-                }
-
-                StringBuilder lst = new StringBuilder();
-                for (int i = 0; i < infos.size(); i++) {
-                    SubscriptionInfo info = infos.get(i);
-                    int subId = info.getSubscriptionId();
-                    TelephonyManager tm = phoneMgr;
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                        tm = phoneMgr.createForSubscriptionId(subId);
-                    }
-                    String header;
-                    if (i == 0) {
-                        header = "First Sim: ";
-                    } else if (i == 1) {
-                        header = "Second Sim: ";
-                    } else if (i == 2) {
-                        header = "Third Sim: ";
-                    } else {
-                        header = "Sim #" + (i + 1) + ": ";
-                    }
-                    lst.append(header).append("--------------------------");
-                    try {
-                        lst.append("\nSLOT / SUB ID : ").append(info.getSimSlotIndex()).append(" / ").append(subId);
-                        lst.append("\nCALL STATE : ").append(tm.getCallState());
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            lst.append("\nIMEI NUMBER : ").append(tm.getImei());
-                            lst.append("\nMEID NUMBER : ").append(tm.getMeid());
-                        }
-                        lst.append("\nMOBILE NUMBER : ").append(safe(tm.getLine1Number()));
-                        lst.append("\nSERIAL NUMBER : ").append(safe(tm.getSimSerialNumber()));
-                        lst.append("\nSIM OPERATOR NAME : ").append(safe(tm.getSimOperatorName()));
-                        lst.append("\nSIM STATE : ").append(tm.getSimState());
-                        lst.append("\nCOUNTRY ISO : ").append(safe(tm.getSimCountryIso()));
-                        lst.append("\n\n");
-                    } catch (SecurityException se) {
-                        lst.append("\nPermission refusee pour lire les details de cette SIM.\n\n");
-                    }
-                }
-                return lst.toString();
             }
-
-            StringBuilder lst = new StringBuilder();
-            lst.append("CALL STATE : ").append(phoneMgr.getCallState()).append("\n");
-            lst.append("MOBILE NUMBER : ").append(safe(phoneMgr.getLine1Number())).append("\n");
-            lst.append("SERIAL NUMBER : ").append(safe(phoneMgr.getSimSerialNumber())).append("\n");
-            lst.append("SIM OPERATOR NAME : ").append(safe(phoneMgr.getSimOperatorName())).append("\n");
-            lst.append("SIM STATE : ").append(phoneMgr.getSimState()).append("\n");
-            lst.append("COUNTRY ISO : ").append(safe(phoneMgr.getSimCountryIso())).append("\n");
-            return lst.toString();
+            if (!sawSim) {
+                out.append("Aucune SIM listee par SubscriptionManager ")
+                        .append("(SIM non exposee ou API < 22).\n")
+                        .append("--- Informations de la SIM par defaut ---\n");
+                appendDefaultSimBlock(out, phoneMgr);
+                if (phoneMgr.getSimState() == TelephonyManager.SIM_STATE_ABSENT) {
+                    out.append("Note : aucune SIM n'est detectee comme presente.\n");
+                }
+            }
+            out.append("Note : le numero de telephone, l'ICCID, l'IMSI et l'IMEI ")
+                    .append("sont masques par Android 10+ ou l'operateur sur certains appareils.\n");
+            return out.toString();
         } catch (SecurityException se) {
             return "Permission refusee pour lire les informations SIM.\n";
-        } catch (Exception e) {
+        } catch (Throwable e) {
             return "Erreur lecture SIM : " + e.getMessage() + "\n";
         }
     }

@@ -1145,6 +1145,16 @@ class EbolaBot:
                 await self.send_text_to_targets(
                     f"Client déconnecté : {self.control.describe(session)}")
 
+    async def send_location_to_targets(self, lat, lon):
+        targets = self.target_chat_ids()
+        app = self.app
+        for chat_id in targets:
+            try:
+                await self._retry_call(lambda cid=chat_id: app.bot.send_location(
+                    chat_id=cid, latitude=lat, longitude=lon))
+            except Exception as e:
+                LOG.warning("send_location chat=%s: %s", chat_id, e)
+
     async def handle_response_event(self, event):
         session = event.get("session")
         action = event.get("action", "")
@@ -1154,6 +1164,19 @@ class EbolaBot:
         header = f"[{tag}] {label}"
         body = (header + " :\n" + text) if text else header
         await self.send_text_to_targets(body)
+        # [FIX] position : envoyer aussi une epingle de carte Telegram
+        if (action or "").lower() in ("getlocation-result", "getlocation"):
+            import re
+            m_lat = re.search(r"Latitude\s*(?:is|:|=)\s*(-?\d+(?:\.\d+)?)", text or "", re.I)
+            m_lon = re.search(r"Longitude\s*(?:is|:|=)\s*(-?\d+(?:\.\d+)?)", text or "", re.I)
+            if m_lat and m_lon:
+                try:
+                    lat = float(m_lat.group(1))
+                    lon = float(m_lon.group(1))
+                    if -90 <= lat <= 90 and -180 <= lon <= 180:
+                        await self.send_location_to_targets(lat, lon)
+                except ValueError:
+                    pass
 
     async def handle_file_event(self, event):
         session = event.get("session")

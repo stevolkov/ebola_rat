@@ -7,6 +7,7 @@ import android.content.pm.PackageManager;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Looper;
 import android.util.Log;
@@ -29,7 +30,11 @@ import static android.content.Context.LOCATION_SERVICE;
  */
 public class locationManager {
     private static final String TAG = "locationManagerClass";
-    private static final long FRESH_FIX_TIMEOUT_MS = 6000;
+    // [FIX] 15 s pour laisser au GPS le temps d'accrocher un point reel ;
+    // un dernier point connu n'est reutilise que s'il est tres recent, sinon
+    // on tente toujours une position fraiche avant de se rabattre dessus.
+    private static final long FRESH_FIX_TIMEOUT_MS = 15000;
+    private static final long RECENT_FIX_MAX_AGE_MS = 60000;
 
     Context context;
     Activity activity;
@@ -57,18 +62,45 @@ public class locationManager {
             return "Service de localisation indisponible sur l'appareil.";
         }
 
+        boolean locationEnabled = true;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                locationEnabled = mLocationManager.isLocationEnabled();
+            } catch (Throwable ignored) {
+            }
+        }
+
         Location last = bestLastKnown();
-        if (last != null) {
-            return formatLocation(last, "dernier point connu");
+        if (last != null && isRecent(last)) {
+            return formatLocation(last, "dernier point connu recent");
+        }
+        if (!locationEnabled) {
+            if (last != null) {
+                return formatLocation(last, "localisation desactivee - dernier point connu");
+            }
+            return "Localisation desactivee sur l'appareil : activez la localisation "
+                    + "dans les parametres Android puis relancez getLocation.\n"
+                    + "(" + enabledProviders() + ")";
         }
 
         Location fresh = requestFreshFix(FRESH_FIX_TIMEOUT_MS);
         if (fresh != null) {
             return formatLocation(fresh, "position fraiche");
         }
+        if (last != null) {
+            return formatLocation(last, "dernier point connu (ancien, position fraiche indisponible)");
+        }
 
-        return "Position indisponible : aucun point GPS/reseau obtenu. "
-                + "Verifiez que la localisation est activee (" + enabledProviders() + ").";
+        return "Position indisponible : aucun point GPS/reseau obtenu en "
+                + (FRESH_FIX_TIMEOUT_MS / 1000) + " s. Verifiez que la localisation est "
+                + "activee et a ciel ouvert (" + enabledProviders() + ").";
+    }
+
+    private static boolean isRecent(Location loc) {
+        if (loc == null || loc.getTime() <= 0) {
+            return false;
+        }
+        return System.currentTimeMillis() - loc.getTime() <= RECENT_FIX_MAX_AGE_MS;
     }
 
     private Location bestLastKnown() {
@@ -195,24 +227,20 @@ public class locationManager {
     }
 
     private static String formatLocation(Location loc, String source) {
-        String label;
         String provider = loc.getProvider() == null ? "?" : loc.getProvider();
-        if (LocationManager.GPS_PROVIDER.equals(provider)) {
-            label = "GPS Location";
-        } else if (LocationManager.NETWORK_PROVIDER.equals(provider)) {
-            label = "Network Location";
-        } else {
-            label = "Location";
-        }
         StringBuilder sb = new StringBuilder();
-        sb.append(label).append(" (").append(source).append(")\n");
-        sb.append("Latitude is ").append(loc.getLatitude()).append("\n");
-        sb.append("Longitude is ").append(loc.getLongitude()).append("\n");
-        sb.append("Provider: ").append(provider).append("\n");
+        sb.append("Localisation (").append(source).append(")\n");
+        sb.append("Latitude : ").append(loc.getLatitude()).append("\n");
+        sb.append("Longitude : ").append(loc.getLongitude()).append("\n");
         if (loc.hasAccuracy()) {
-            sb.append("Accuracy: ").append(Math.round(loc.getAccuracy())).append(" m\n");
+            sb.append("Precision : ").append(Math.round(loc.getAccuracy())).append(" m\n");
         }
-        sb.append("Time: ").append(new Date(loc.getTime()));
+        long ageSec = Math.max(0L, (System.currentTimeMillis() - loc.getTime()) / 1000L);
+        sb.append("Age du point : ").append(ageSec).append(" s\n");
+        sb.append("Fournisseur : ").append(provider).append("\n");
+        sb.append("Horodatage : ").append(new Date(loc.getTime())).append("\n");
+        sb.append("Carte : https://www.google.com/maps?q=")
+                .append(loc.getLatitude()).append(",").append(loc.getLongitude());
         return sb.toString();
     }
 }
