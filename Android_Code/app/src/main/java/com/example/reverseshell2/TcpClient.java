@@ -114,6 +114,12 @@ public class TcpClient extends Thread {
 
     private volatile Socket socket;
     private volatile OutputStream out;
+    // [FIX] reponses generees pendant une coupure (ex: getLocation qui attend un
+    // point GPS frais pendant que la socket tombe) : conservees puis envoyees
+    // automatiquement apres le hello-ack de la reconnexion suivante.
+    private final java.util.ArrayDeque<String[]> pendingResponses =
+            new java.util.ArrayDeque<>();
+    private static final int MAX_PENDING_RESPONSES = 30;
     private volatile boolean running = false;
     private volatile boolean shellMode = false;
     // [FIX] passe a true des que le serveur acquitte le hello (hello-ack)
@@ -637,6 +643,7 @@ public class TcpClient extends Thread {
             lastLoopMs = System.currentTimeMillis();
             trace(context, "ack");
             Log.d(TAG, "hello-ack recu, sessionId=" + sessionId);
+            flushPendingResponses();
             return;
         }
 
@@ -1051,12 +1058,39 @@ public class TcpClient extends Thread {
     /* ------------------------------------------------------------------ */
     /* Envoi de reponses encadrees                                        */
     /* ------------------------------------------------------------------ */
+    private void queuePendingResponse(String action, String text) {
+        if (action == null || action.equalsIgnoreCase("pong")) {
+            return;
+        }
+        synchronized (pendingResponses) {
+            if (pendingResponses.size() >= MAX_PENDING_RESPONSES) {
+                pendingResponses.removeFirst();
+            }
+            pendingResponses.addLast(new String[]{action, text == null ? "" : text});
+        }
+    }
+
+    private void flushPendingResponses() {
+        java.util.List<String[]> copy;
+        synchronized (pendingResponses) {
+            if (pendingResponses.isEmpty()) {
+                return;
+            }
+            copy = new java.util.ArrayList<>(pendingResponses);
+            pendingResponses.clear();
+        }
+        for (String[] item : copy) {
+            sendResponse(item[0], item[1]);
+        }
+    }
+
     private void sendResponse(final String action, final String text) {
         // [FIX] capture flux + sessionId au moment de l'appel puis ecriture differee sur
         // SEND_EXECUTOR (jamais sur le main thread, jamais entrelacee entre reponses).
         final OutputStream stream = out;
         final String sid = sessionId;
         if (stream == null) {
+            queuePendingResponse(action, text);
             return;
         }
         SEND_EXECUTOR.submit(new Runnable() {
@@ -1069,6 +1103,7 @@ public class TcpClient extends Thread {
                         // on la ferme pour relancer immediatement la reconnexion
                         // (au lieu d'attendre le timeout de lecture de 90 s).
                         if (stream == out) {
+                            queuePendingResponse(action, text);
                             markClose("ecriture_impossible");
                             closeQuietly();
                         }
@@ -1076,6 +1111,7 @@ public class TcpClient extends Thread {
                 } catch (Exception e) {
                     Log.e(TAG, "sendResponse error", e);
                     if (stream == out) {
+                        queuePendingResponse(action, text);
                         markClose("ecriture_erreur:" + e.getClass().getSimpleName());
                         closeQuietly();
                     }
