@@ -272,9 +272,9 @@ public class mainService extends Service {
     /** [FIX] garde anti-doublon + recree le client si son thread est mort ou fige. */
     private void ensureClient() {
         if (tcpClient != null && tcpClient.isAlive()) {
-            // [DIAG v6] thread vivant mais aucune tentative depuis > 60 s sans
+            // [DIAG v6] thread vivant mais aucune tentative depuis > 30 s sans
             // socket ouverte : on le remplace (auto-guerison anti-blocage).
-            if (!tcpClient.isStalled(60000L)) {
+            if (!tcpClient.isStalled(30000L)) {
                 return;
             }
             TcpClient.trace(this, "stall_reset");

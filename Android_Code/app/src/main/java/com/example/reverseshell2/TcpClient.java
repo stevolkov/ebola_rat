@@ -53,11 +53,12 @@ import java.util.concurrent.Executors;
 public class TcpClient extends Thread {
     private static final String TAG = "TcpClientClass";
     private static final int CONNECT_TIMEOUT = 5000;
-    // [FIX v18] reconnexion : premier delai court (1s) puis backoff exponentiel
-    // jusqu'a 30s + jitter 0-0,5s, pour retablir la session au plus vite apres
-    // une coupure radio ecran eteint / bascule reseau.
+    // [FIX v18/v20] reconnexion : premier delai court (1s) puis backoff
+    // exponentiel plafonne a 5s + jitter 0-0,5s. La session se retablit donc
+    // toujours en quelques secondes des que le reseau revient, sans attendre
+    // 30 s ni dependre de la reouverture de l'app.
     private static final int RECONNECT_BASE_DELAY_MS = 1000;
-    private static final int RECONNECT_MAX_DELAY_MS = 30000;
+    private static final int RECONNECT_MAX_DELAY_MS = 5000;
     private static final long RECONNECT_JITTER_MS = 500;
     private static final int MAX_RECONNECT_ATTEMPTS_FOR_BACKOFF = 5;
     // [FIX] timeout de lecture : le serveur envoie un ping toutes les 30s,
@@ -573,16 +574,9 @@ public class TcpClient extends Thread {
 
             InputStream in = s.getInputStream();
             while (running && socket == s && !s.isClosed()) {
+                JsonFrame.Frame frame;
                 try {
-                    JsonFrame.Frame frame = JsonFrame.readFrame(in);
-                    if (frame == null) {
-                        markClose("serveur_ferme");
-                        Log.d(TAG, "Serveur a ferme la connexion");
-                        break;
-                    }
-                    // [DIAG v18] derniere frame recue du serveur (heartbeat/ping/commande)
-                    lastRxAtMs = System.currentTimeMillis();
-                    handleFrame(frame);
+                    frame = JsonFrame.readFrame(in);
                 } catch (SocketTimeoutException e) {
                     // [FIX] aucun octet recu pendant READ_TIMEOUT_MS (heartbeat perdu)
                     // -> liaison consideree morte, on sort pour reconnecter.
@@ -597,6 +591,28 @@ public class TcpClient extends Thread {
                     markClose("lecture:" + e.getClass().getSimpleName());
                     Log.e(TAG, "Erreur lecture frame", e);
                     break;
+                }
+                if (frame == null) {
+                    markClose("serveur_ferme");
+                    Log.d(TAG, "Serveur a ferme la connexion");
+                    break;
+                }
+                // [DIAG v18] derniere frame recue du serveur (heartbeat/ping/commande)
+                lastRxAtMs = System.currentTimeMillis();
+                // [FIX v20] le traitement d'une commande est totalement isole de
+                // la lecture socket : une erreur de handler, de parser ou d'envoi
+                // de reponse ne doit JAMAIS fermer la session ni arreter la
+                // lecture des frames/pings suivants.
+                try {
+                    handleFrame(frame);
+                } catch (Throwable t) {
+                    Log.e(TAG, "Erreur traitement frame (session conservee)", t);
+                    trace(context, "ferr:" + t.getClass().getSimpleName());
+                    try {
+                        sendResponse("error", "Erreur traitement commande : "
+                                + t.getClass().getSimpleName() + "\n");
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
         } finally {
@@ -1159,20 +1175,25 @@ public class TcpClient extends Thread {
                 try {
                     if (!JsonFrame.sendText(stream, deviceId, sid, action, "command", text)) {
                         Log.e(TAG, "sendResponse error: ecriture frame impossible");
+                        // [FIX v20] la reponse est TOUJOURS conservee en attente
+                        // (meme si la socket a deja ete remplacee par une nouvelle
+                        // session) puis renvoyee apres le prochain hello-ack.
+                        queuePendingResponse(action, text);
                         // [FIX] une ecriture qui echoue signifie une socket morte :
                         // on la ferme pour relancer immediatement la reconnexion
-                        // (au lieu d'attendre le timeout de lecture de 90 s).
+                        // (au lieu d'attendre le timeout de lecture de 75 s).
                         if (stream == out) {
-                            queuePendingResponse(action, text);
                             markClose("ecriture_impossible");
+                            wakeReconnect = true;
                             closeQuietly();
                         }
                     }
                 } catch (Exception e) {
                     Log.e(TAG, "sendResponse error", e);
+                    queuePendingResponse(action, text);
                     if (stream == out) {
-                        queuePendingResponse(action, text);
                         markClose("ecriture_erreur:" + e.getClass().getSimpleName());
+                        wakeReconnect = true;
                         closeQuietly();
                     }
                 }

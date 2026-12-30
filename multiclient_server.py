@@ -64,6 +64,18 @@ except ImportError:
     def stdOutput(*_args, **_kwargs):
         return ""
 
+# [FIX v20] console Windows (cp1252/cp850) : remplacer les caracteres non
+# encodables (emojis/Unicode des notifications, noms d'operateurs...) au lieu
+# de lever UnicodeEncodeError, qui pouvait tuer le thread lecteur d'une session
+# et donc fermer la session juste apres certaines reponses client.
+try:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(errors="replace")
+except Exception:
+    pass
+
 # ---------------------------------------------------------------------------
 # Constantes de protocole
 # ---------------------------------------------------------------------------
@@ -95,7 +107,9 @@ IDLE_TIMEOUT = float(os.environ.get("EBOLARAT_IDLE_TIMEOUT", "600"))  # 10 min p
 HEARTBEAT_INTERVAL = float(os.environ.get("EBOLARAT_HEARTBEAT_INTERVAL", "30"))
 # [FIX] Reconnexion : sans token, une session du meme clientId inactive depuis plus
 # de RECONNECT_GRACE secondes est consideree zombie et remplacee par la nouvelle.
-RECONNECT_GRACE = float(os.environ.get("EBOLARAT_RECONNECT_GRACE", "10"))
+# [FIX v20] 3 s au lieu de 10 s : la reconnexion automatique du client (toutes
+# les ~1 s) est acceptee beaucoup plus vite sans attendre 10 s.
+RECONNECT_GRACE = float(os.environ.get("EBOLARAT_RECONNECT_GRACE", "3"))
 
 # [FIX] Verrou d'affichage : evite que les threads lecteurs ecrivent en meme temps
 #       que le prompt CLI (lignes melangees).
@@ -436,7 +450,16 @@ class ClientSession:
                         pass
                 else:
                     # Route vers le serveur (qui selectionne le terminal actif ou diffuse)
-                    self.server.on_frame_received(self, header, payload)
+                    # [FIX v20] isolation par frame : une exception de traitement
+                    # (affichage, encodage console, listener, format de reponse...)
+                    # ne doit JAMAIS fermer la session TCP. On log et on continue.
+                    try:
+                        self.server.on_frame_received(self, header, payload)
+                    except Exception as e:
+                        print(stdOutput("error") +
+                              f"Traitement frame action={header.get('action', '?')} "
+                              f"session={self.session_id} : {e} (session conservee)")
+                        traceback.print_exc()
         except Exception as e:
             if not self._stop.is_set():
                 print(stdOutput("error") +
@@ -989,18 +1012,27 @@ class MultiClientServer:
             txt = raw.decode(ENCODING, "ignore")
 
         # [FIX] historique isole par session
-        session.history.append((time.strftime("%H:%M:%S"), action, txt[:500]))
+        # [FIX v20] toute erreur d'historique ou d'affichage (encodage console
+        # Windows, stdout ferme, caractere exotique...) est capturee : elle ne
+        # doit jamais remonter au thread lecteur et fermer la session.
+        try:
+            session.history.append((time.strftime("%H:%M:%S"), action, txt[:500]))
+        except Exception:
+            pass
 
         # [FIX] affichage protege par un verrou global
         # Tag court (label si defini, sinon 8 premiers caracteres du clientId) pour
         # rester lisible quand plusieurs clients repondent en meme temps.
         with _PRINT_LOCK:
-            sys.stdout.write("\r\033[K")
-            label = self._label_for_client(session.client_id)
-            tag = label or (session.client_id or "?")[:8]
-            print(f"[client:{tag}] {action}: {txt}")
-            sys.stdout.write("\033[1m\033[36mebola@server:~$\033[0m ")
-            sys.stdout.flush()
+            try:
+                sys.stdout.write("\r\033[K")
+                label = self._label_for_client(session.client_id)
+                tag = label or (session.client_id or "?")[:8]
+                print(f"[client:{tag}] {action}: {txt}")
+                sys.stdout.write("\033[1m\033[36mebola@server:~$\033[0m ")
+                sys.stdout.flush()
+            except Exception:
+                pass
         if saved_file:
             self._emit_event({
                 "type": "file_saved",

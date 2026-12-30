@@ -14,8 +14,8 @@ android {
         // installable partout, sans activer les restrictions plus recentes
         // (cleartext Android 9, activites en arriere-plan Android 10, scoped storage...).
         targetSdk 24
-        versionCode 19
-        versionName "2.8"
+        versionCode 20
+        versionName "2.9"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 

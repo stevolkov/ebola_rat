@@ -534,6 +534,38 @@ def main():
             check("l'ancienne session zombie est fermee", not sess_z.is_alive())
             check("le nouveau client Z2 recoit hello-ack", bool(z2.wait_for("hello-ack", 1, 3.0)))
 
+        # --- 8bis. Exception de traitement d'une reponse -> session conservee ---
+        print("\n[8bis] Erreur de traitement d'une reponse ne ferme pas la session")
+        err_cli = FakeClient(port, "device-ERR", "ErrModel")
+        extra_clients.append(err_cli)
+        err_cli.start()
+        err_ok = wait_until(
+            lambda: server.manager.get_by_client("device-ERR") is not None, 4.0)
+        sess_err = server.manager.get_by_client("device-ERR") if err_ok else None
+        check("session ERR creee", sess_err is not None)
+        if sess_err is not None:
+            orig_display = server.display_client_response
+
+            def _boom(session, header, payload):
+                if header.get("action") == "boom-action":
+                    raise UnicodeEncodeError("charmap", "x", 0, 1, "boom")
+                return orig_display(session, header, payload)
+
+            server.display_client_response = _boom
+            try:
+                err_cli.send_frame("boom-action", "declenche erreur")
+                time.sleep(0.3)
+                err_cli.send_frame("deviceinfo", "apres-erreur")
+                got_after = wait_until(
+                    lambda: any("apres-erreur" in h[2] for h in sess_err.history), 3.0)
+                check("session toujours active apres exception de traitement",
+                      sess_err.is_alive() and
+                      server.manager.get_by_client("device-ERR") is sess_err)
+                check("reponse suivante traitee dans la meme session", got_after,
+                      f"history={list(sess_err.history)[-3:]}")
+            finally:
+                server.display_client_response = orig_display
+
         # --- 9. Arret / redemarrage serveur : reconnexion auto des clients ---
         print("\n[9] Arret puis redemarrage du serveur")
         for cl in (a, b, c, b2) + tuple(extra_clients):
