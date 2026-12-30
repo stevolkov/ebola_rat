@@ -221,6 +221,28 @@ public class TcpClient extends Thread {
             networkCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
+                    // [FIX v10] memorise le nouveau reseau actif pour que le
+                    // watcher suive le reseau qui porte la socket, pas un reseau
+                    // tiers. Si une session est etablie sur un reseau plus ancien,
+                    // on conserve la socket (l'OS peut la maintenir sur l'ancien
+                    // reseau le temps d'une bascule).
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        try {
+                            ConnectivityManager cm = (ConnectivityManager)
+                                    context.getSystemService(Context.CONNECTIVITY_SERVICE);
+                            if (cm != null && connectNetwork != null
+                                    && cm.getActiveNetwork() != null
+                                    && !cm.getActiveNetwork().equals(connectNetwork)) {
+                                Log.d(TAG, "Reseau actif change : ancienne=" + connectNetwork
+                                        + " nouvelle=" + cm.getActiveNetwork());
+                                // Ne pas fermer : la socket peut survivre a la bascule.
+                                // On met a jour la reference pour le futur onLost.
+                                connectNetwork = cm.getActiveNetwork();
+                            }
+                        } catch (Throwable t) {
+                            Log.w(TAG, "Mise a jour reseau actif impossible: " + t);
+                        }
+                    }
                     // [FIX] ne jamais couper une session etablie lors d'un
                     // changement de reseau par defaut : on ecourte seulement
                     // l'attente de backoff si le client est deconnecte.
@@ -404,6 +426,21 @@ public class TcpClient extends Thread {
                     }
                 } catch (Throwable t) {
                     Log.w(TAG, "Reseau actif indetermine: " + t);
+                }
+            }
+            // [FIX v10] lie la socket au reseau actif enregistre : sans ca, l'OS peut
+            // utiliser un autre reseau que celui surveille par le watcher, et onLost()
+            // couperait la socket alors qu'elle est encore valide sur un autre reseau.
+            // bindNetwork() est une API Android (>= 23) : appelee par reflexion pour
+            // rester compilable avec -source 8.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && connectNetwork != null) {
+                try {
+                    java.lang.reflect.Method m =
+                            s.getClass().getMethod("bindNetwork",
+                                    Class.forName("android.net.Network"));
+                    m.invoke(s, connectNetwork);
+                } catch (Throwable t) {
+                    Log.w(TAG, "bindNetwork impossible: " + t);
                 }
             }
             s.connect(new InetSocketAddress(config.IP, Integer.parseInt(config.port)), CONNECT_TIMEOUT);
@@ -1141,12 +1178,24 @@ public class TcpClient extends Thread {
                     || pm.isIgnoringBatteryOptimizations(ctx.getPackageName());
             boolean idle = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
                     && pm.isDeviceIdleMode();
+            int ds = -1;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                try {
+                    ConnectivityManager cm = (ConnectivityManager)
+                            ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                    if (cm != null) {
+                        ds = cm.getRestrictBackgroundStatus();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
             return " batt=" + (batt ? "1" : "0")
                     + " sav=" + (pm.isPowerSaveMode() ? "1" : "0")
                     + " idle=" + (idle ? "1" : "0")
-                    + " scr=" + (pm.isInteractive() ? "1" : "0");
+                    + " scr=" + (pm.isInteractive() ? "1" : "0")
+                    + " ds=" + ds;
         } catch (Throwable t) {
-            return " batt=? sav=? idle=? scr=?";
+            return " batt=? sav=? idle=? scr=? ds=?";
         }
     }
 

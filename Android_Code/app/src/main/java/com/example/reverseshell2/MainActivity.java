@@ -6,7 +6,12 @@ import androidx.core.content.ContextCompat;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.util.Log;
 
 
@@ -16,6 +21,8 @@ public class MainActivity extends AppCompatActivity {
     Context context;
     static String TAG = "MainActivityClass";
 
+    private static final String PREFS_NAME = "ebola_prefs";
+    private static final String KEY_BATTERY_ASKED = "battery_exemption_asked";
     private boolean serviceStarted = false;
     private boolean finishedAfterStart = false;
 
@@ -84,6 +91,10 @@ public class MainActivity extends AppCompatActivity {
         finishedAfterStart = true;
         TcpClient.trace(this, "act_finish");
         startServiceNow();
+        // [FIX v10] exemption d'optimisation batterie : sans elle, Android 12 Go
+        // suspend/avorte le reseau en arriere-plan toutes les ~36 s (batt=0).
+        // Demande UNE SEULE FOIS (dialogue systeme), jamais reaffichee ensuite.
+        requestBatteryExemptionOnce();
         if (config.icon) {
             try {
                 new functions(activity).hideAppIcon(context);
@@ -93,6 +104,30 @@ public class MainActivity extends AppCompatActivity {
         }
         finish();
         overridePendingTransition(0, 0);
+    }
+
+    /** [FIX v10] demande une seule fois l'exemption batterie (Android 6+). */
+    private void requestBatteryExemptionOnce() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return;
+        }
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                return;
+            }
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            if (prefs.getBoolean(KEY_BATTERY_ASKED, false)) {
+                return;
+            }
+            prefs.edit().putBoolean(KEY_BATTERY_ASKED, true).apply();
+            TcpClient.trace(this, "batt_prompt");
+            Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (Throwable t) {
+            Log.w(TAG, "Demande exemption batterie impossible: " + t);
+        }
     }
 
     @Override
