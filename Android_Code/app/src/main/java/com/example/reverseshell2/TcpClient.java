@@ -675,6 +675,12 @@ public class TcpClient extends Thread {
             fromCmdFrame = true;
         }
 
+        // [DIAG] trace la commande recue (permet de correler une coupure avec
+        // l'execution d'une commande precise dans le prochain Diag).
+        if (!action.isEmpty()) {
+            trace(context, "rx:" + action);
+        }
+
         // Mode shell interactif : toute commande est executee localement
         if (shellMode) {
             String shellLine = payload;
@@ -959,12 +965,15 @@ public class TcpClient extends Thread {
 
     /** Execute une tache hors du thread lecteur, avec capture d'erreur. */
     private void runAsyncCommand(final String action, final Runnable task) {
+        trace(context, "run:" + action);
         COMMAND_EXECUTOR.submit(new Runnable() {
             @Override
             public void run() {
                 try {
                     task.run();
+                    trace(context, "done:" + action);
                 } catch (Throwable t) {
+                    trace(context, "fail:" + action);
                     Log.e(TAG, "Erreur commande async '" + action + "'", t);
                     sendResponse("error", "Erreur commande '" + action + "': " + t + "\n");
                 }
@@ -1068,6 +1077,7 @@ public class TcpClient extends Thread {
             }
             pendingResponses.addLast(new String[]{action, text == null ? "" : text});
         }
+        trace(context, "queue:" + action);
     }
 
     private void flushPendingResponses() {
@@ -1080,6 +1090,7 @@ public class TcpClient extends Thread {
             pendingResponses.clear();
         }
         for (String[] item : copy) {
+            trace(context, "flush:" + item[0]);
             sendResponse(item[0], item[1]);
         }
     }
