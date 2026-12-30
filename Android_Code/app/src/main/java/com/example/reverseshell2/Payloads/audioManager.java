@@ -32,7 +32,6 @@ import java.util.concurrent.Executors;
 public class audioManager extends Service {
 
     static String TAG = "audioManagerClass";
-    private static final int MAX_AUDIO_BYTES = 6 * 1024 * 1024;
 
     static File audiofile = null;
     MediaRecorder mRecorder = null;
@@ -148,13 +147,17 @@ public class audioManager extends Service {
             audiofile = null;
             if (stopped && file != null && file.exists() && file.length() > 0) {
                 try {
-                    if (file.length() > MAX_AUDIO_BYTES) {
+                    // [FIX] envoi en morceaux : plus aucune limite de taille audio.
+                    long size = file.length();
+                    TcpClient.sendFromService("audio",
+                            "Envoi de l'audio (" + size + " octets)...\n");
+                    boolean sent = TcpClient.sendFileFromService("Audio", ".m4a", file);
+                    if (sent) {
                         TcpClient.sendFromService("audio",
-                                "Enregistrement audio trop volumineux (" + file.length() + " octets) : non envoye.\n");
+                                "Audio envoye (" + size + " octets).\n");
                     } else {
-                        byte[] data = readFile(file);
-                        String encoded = Base64.encodeToString(data, Base64.NO_WRAP);
-                        TcpClient.sendFromService("stopaudio-data", encoded);
+                        TcpClient.sendFromService("audio",
+                                "Echec envoi audio (" + size + " octets).\n");
                     }
                 } catch (Throwable e) {
                     Log.e(TAG, "read audio error", e);

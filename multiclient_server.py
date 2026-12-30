@@ -268,6 +268,10 @@ class ClientSession:
         self._send_lock = threading.Lock()
         self._stop = threading.Event()
         self._reader_thread = None
+        # [FIX] transferts de fichiers volumineux en morceaux (video/audio) :
+        # id de transfert -> etat (fichier temporaire, taille attendue, recus).
+        self.file_transfers = {}
+        self._file_lock = threading.Lock()
         # [FIX] writer thread supprime : jamais utilise (write_async jamais appele),
         #        send_frame est deja thread-safe via _send_lock -> 1 thread/client economise
 
@@ -297,6 +301,21 @@ class ClientSession:
             pass
         try:
             self.conn.close()
+        except Exception:
+            pass
+        # [FIX] supprime les transferts partiels si la session tombe en cours d'envoi.
+        try:
+            with self._file_lock:
+                for st in self.file_transfers.values():
+                    try:
+                        st["fh"].close()
+                    except Exception:
+                        pass
+                    try:
+                        os.remove(st["tmp"])
+                    except Exception:
+                        pass
+                self.file_transfers.clear()
         except Exception:
             pass
         self.manager.remove(self.session_id)
@@ -563,6 +582,12 @@ class CommandRouter:
         if action == "pong":
             return
 
+        if action == "file-chunk":
+            # [FIX] upload en morceaux (video/audio volumineux) : reassemblage
+            # incremental cote serveur sans limite de taille.
+            self.server.handle_file_chunk(session, header, payload)
+            return
+
         self.server.display_client_response(session, header, payload)
 
 
@@ -753,6 +778,106 @@ class MultiClientServer:
     # --- reception de frame -------------------------------------------------
     def on_frame_received(self, session, header, payload):
         self.router.route(session, header, payload)
+
+    def handle_file_chunk(self, session, header, payload):
+        """[FIX] Reassemble un fichier envoye en plusieurs frames `file-chunk`.
+
+        Payload JSON : {"id","kind","ext","index","total","data"(base64)}.
+        Les morceaux arrivent dans l'ordre sur la socket ; on ecrit au fur et
+        a mesure dans Dumps/.<id>.part puis on renomme a la fin. Aucune limite
+        de taille cote fichier (seule la taille d'un morceau est bornee).
+        """
+        try:
+            body = json.loads(payload.decode(ENCODING))
+            if not isinstance(body, dict):
+                return
+            tid = re.sub(r"[^A-Za-z0-9_-]", "", str(body.get("id", "")))[:64]
+            kind = re.sub(r"[^A-Za-z0-9_-]", "", str(body.get("kind", "File")))[:20] or "File"
+            ext = "." + re.sub(r"[^A-Za-z0-9]", "", str(body.get("ext", ".bin")).lstrip("."))[:8]
+            total = max(1, int(body.get("total", 1)))
+            data = base64.b64decode(body.get("data", ""))
+        except Exception as e:
+            print(stdOutput("error") + f"file-chunk invalide: {e}")
+            return
+        if not tid:
+            return
+        complete = None
+        with session._file_lock:
+            st = session.file_transfers.get(tid)
+            if st is None:
+                try:
+                    os.makedirs(DUMP_DIR, exist_ok=True)
+                    timestr = time.strftime("%Y%m%d-%H%M%S")
+                    safe_cid = (session.client_id or "unknown").replace(":", "_")[:36]
+                    final_path = os.path.join(
+                        DUMP_DIR, f"{kind}_{safe_cid}_{timestr}{ext}")
+                    if os.path.exists(final_path):
+                        final_path = os.path.join(
+                            DUMP_DIR, f"{kind}_{safe_cid}_{timestr}_{tid[:6]}{ext}")
+                    tmp_path = os.path.join(DUMP_DIR, f".{tid}.part")
+                    fh = open(tmp_path, "wb")
+                except OSError as e:
+                    print(stdOutput("error") + f"file-chunk ouverture impossible: {e}")
+                    return
+                st = {"fh": fh, "tmp": tmp_path, "final": final_path,
+                      "kind": kind, "received": 0, "total": total, "size": 0}
+                session.file_transfers[tid] = st
+            try:
+                st["fh"].write(data)
+                st["fh"].flush()
+                st["received"] += 1
+                st["size"] += len(data)
+            except Exception as e:
+                print(stdOutput("error") + f"file-chunk ecriture impossible: {e}")
+                try:
+                    st["fh"].close()
+                except Exception:
+                    pass
+                try:
+                    os.remove(st["tmp"])
+                except Exception:
+                    pass
+                session.file_transfers.pop(tid, None)
+                return
+            if st["received"] >= st["total"]:
+                try:
+                    st["fh"].close()
+                except Exception:
+                    pass
+                try:
+                    os.replace(st["tmp"], st["final"])
+                except Exception as e:
+                    print(stdOutput("error") + f"file-chunk finalisation impossible: {e}")
+                    try:
+                        os.remove(st["tmp"])
+                    except Exception:
+                        pass
+                    session.file_transfers.pop(tid, None)
+                    return
+                complete = st
+                session.file_transfers.pop(tid, None)
+        if complete is not None:
+            self._emit_file_saved(session, complete)
+
+    def _emit_file_saved(self, session, st):
+        """Affiche/historise la sauvegarde d'un fichier reassemble."""
+        kind = st["kind"]
+        action_label = {
+            "video": "stopvideo-data",
+            "audio": "stopaudio-data",
+        }.get(kind.lower(), "file")
+        txt = f"[{kind.lower()} sauvegarde: {st['final']} ({st['size']} octets)]"
+        try:
+            session.history.append((time.strftime("%H:%M:%S"), action_label, txt[:500]))
+        except Exception:
+            pass
+        with _PRINT_LOCK:
+            sys.stdout.write("\r\033[K")
+            label = self._label_for_client(session.client_id)
+            tag = label or (session.client_id or "?")[:8]
+            print(f"[client:{tag}] {action_label}: {txt}")
+            sys.stdout.write("\033[1m\033[36mebola@server:~$\033[0m ")
+            sys.stdout.flush()
 
     def display_client_response(self, session, header, payload):
         """Affiche la reponse d'un client dans le terminal actif du serveur."""

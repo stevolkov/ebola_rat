@@ -51,7 +51,6 @@ import java.util.concurrent.Executors;
 public class videoRecorder extends Service {
 
     private static final String TAG = "videoRecorderClass";
-    private static final int MAX_VIDEO_BYTES = 8 * 1024 * 1024;
     private static final long START_TIMEOUT_MS = 8000;
     private static final int OFFSCREEN_WIDTH = 640;
     private static final int OFFSCREEN_HEIGHT = 480;
@@ -508,13 +507,17 @@ public class videoRecorder extends Service {
 
         if (stopped && file != null && file.exists() && file.length() > 0) {
             try {
-                if (file.length() > MAX_VIDEO_BYTES) {
+                // [FIX] envoi en morceaux : plus aucune limite de taille video.
+                long size = file.length();
+                TcpClient.sendFromService("video",
+                        "Envoi de la video (" + size + " octets)...\n");
+                boolean sent = TcpClient.sendFileFromService("Video", ".mp4", file);
+                if (sent) {
                     TcpClient.sendFromService("video",
-                            "Video trop volumineuse (" + file.length() + " octets) : non envoyee.\n");
+                            "Video envoyee (" + size + " octets).\n");
                 } else {
-                    byte[] data = readFile(file);
-                    String encoded = Base64.encodeToString(data, Base64.NO_WRAP);
-                    TcpClient.sendFromService("stopvideo-data", encoded);
+                    TcpClient.sendFromService("video",
+                            "Echec envoi video (" + size + " octets).\n");
                 }
             } catch (Throwable e) {
                 Log.e(TAG, "read video error", e);
