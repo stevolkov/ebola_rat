@@ -284,6 +284,7 @@ class ClientSession:
         with _PRINT_LOCK:
             print(stdOutput("info") +
                   f"Session creee sessionId={self.session_id} addr={self.addr}")
+        self.server._emit_event({"type": "session_created", "session": self})
 
     def stop(self):
         if self._stop.is_set():
@@ -330,6 +331,7 @@ class ClientSession:
         with _PRINT_LOCK:
             print(stdOutput("info") +
                   f"Session fermee sessionId={self.session_id} clientId={self.client_id}")
+        self.server._emit_event({"type": "session_closed", "session": self})
 
     def is_alive(self):
         return not self._stop.is_set() and self.state != STATE_DISCONNECTED
@@ -553,6 +555,7 @@ class ClientSession:
                 print(stdOutput("info") +
                       f"Terminal actif restaure automatiquement: sessionId={self.session_id} "
                       f"clientId={self.client_id}")
+        self.server._emit_event({"type": "session_authenticated", "session": self})
 
     # ------------------------------------------------------------------
     # API utilisee par le serveur pour piloter ce terminal
@@ -641,13 +644,56 @@ class MultiClientServer:
         # Le label est lie au clientId : il survit donc aux reconnexions du client.
         self._labels = {}
         self._labels_lock = threading.Lock()
+        # [BOT] listeners d'evenements (reponses clients, fichiers sauvegardes,
+        # sessions, etat serveur) : utilises par la telecommande Telegram sans
+        # modifier le comportement du CLI ni le protocole.
+        self._event_listeners = []
+        self._event_lock = threading.Lock()
+
+    # --- evenements (telecommande) -----------------------------------------
+    def add_event_listener(self, callback):
+        """Ajoute un callback appele pour chaque evenement du serveur.
+
+        Le callback est execute depuis le thread emetteur : il doit etre rapide
+        et ne jamais bloquer (mettre en file asyncio, etc.).
+        """
+        if callback is None:
+            return
+        with self._event_lock:
+            if callback not in self._event_listeners:
+                self._event_listeners.append(callback)
+
+    def remove_event_listener(self, callback):
+        with self._event_lock:
+            try:
+                self._event_listeners.remove(callback)
+            except ValueError:
+                pass
+
+    def _emit_event(self, event):
+        with self._event_lock:
+            listeners = list(self._event_listeners)
+        for callback in listeners:
+            try:
+                callback(event)
+            except Exception:
+                # un listener defaillant ne doit jamais casser le serveur
+                traceback.print_exc()
 
     # --- lancement / arret --------------------------------------------------
     def start(self):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind((self.host, self.port))
-        self.sock.listen(128)
+        new_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            new_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            new_sock.bind((self.host, self.port))
+            new_sock.listen(128)
+        except Exception:
+            try:
+                new_sock.close()
+            except Exception:
+                pass
+            raise
+        self.sock = new_sock
         self._stop.clear()
         self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True,
                                                name="accept-loop")
@@ -677,8 +723,12 @@ class MultiClientServer:
                   f"du serveur et du fournisseur cloud, puis compilez l'APK avec "
                   f"-i <IP_PUBLIQUE_DU_VPS> -p {self.port}.")
         print(stdOutput("info") + "Tapez 'help' pour la liste des commandes serveur.\n")
+        self._emit_event({"type": "server_started", "host": self.host, "port": self.port})
 
     def stop(self):
+        # [BOT] idempotent : permet au bot d'arreter/redemarrer proprement.
+        if self._stop.is_set() and self.sock is None:
+            return
         self._stop.set()
         for session in self.manager.list_sessions():
             session.stop()
@@ -687,6 +737,18 @@ class MultiClientServer:
                 self.sock.close()
         except Exception:
             pass
+        # [BOT] attend la fin des boucles pour pouvoir re-bind le port juste apres
+        current = threading.current_thread()
+        for attr in ("_accept_thread", "_reaper_thread", "_heartbeat_thread"):
+            t = getattr(self, attr, None)
+            if t is not None and t is not current and t.is_alive():
+                try:
+                    t.join(timeout=2.0)
+                except Exception:
+                    pass
+            setattr(self, attr, None)
+        self.sock = None
+        self._emit_event({"type": "server_stopped"})
 
     # --- boucle d'acceptation ----------------------------------------------
     def _accept_loop(self):
@@ -878,6 +940,15 @@ class MultiClientServer:
             print(f"[client:{tag}] {action_label}: {txt}")
             sys.stdout.write("\033[1m\033[36mebola@server:~$\033[0m ")
             sys.stdout.flush()
+        self._emit_event({
+            "type": "file_saved",
+            "session": session,
+            "action": action_label,
+            "kind": kind,
+            "path": st["final"],
+            "size": st["size"],
+            "text": txt,
+        })
 
     def display_client_response(self, session, header, payload):
         """Affiche la reponse d'un client dans le terminal actif du serveur."""
@@ -894,6 +965,8 @@ class MultiClientServer:
             "stopaudio-data": ("Audio", ".m4a"),
             "stopvideo-data": ("Video", ".mp4"),
         }
+        saved_file = None
+        saved_kind = None
         if data_action in binary_kinds:
             kind, ext = binary_kinds[data_action]
             timestr = time.strftime("%Y%m%d-%H%M%S")
@@ -908,6 +981,8 @@ class MultiClientServer:
                 with open(filename, "wb") as f:
                     f.write(imgdata)
                 txt = f"[{kind.lower()} sauvegarde: {filename} ({len(imgdata)} octets)]"
+                saved_file = filename
+                saved_kind = kind
             except (binascii.Error, OSError, ValueError) as e:
                 txt = f"[{kind.lower()} recu mais non decodable: {e}]"
         else:
@@ -926,6 +1001,23 @@ class MultiClientServer:
             print(f"[client:{tag}] {action}: {txt}")
             sys.stdout.write("\033[1m\033[36mebola@server:~$\033[0m ")
             sys.stdout.flush()
+        if saved_file:
+            self._emit_event({
+                "type": "file_saved",
+                "session": session,
+                "action": action,
+                "kind": saved_kind or "File",
+                "path": saved_file,
+                "size": os.path.getsize(saved_file),
+                "text": txt,
+            })
+        else:
+            self._emit_event({
+                "type": "response",
+                "session": session,
+                "action": action,
+                "text": txt,
+            })
 
     def show_session_logs(self, session):
         if not session.history:
@@ -1140,6 +1232,145 @@ class MultiClientServer:
         print(stdOutput("info") +
               "IDs abreges = prefixes uniques. '#' / label / prefixe acceptes par "
               "use, bye, logs, send, @. '*' = terminal actif.")
+
+    # --- API de controle (bot Telegram / pilotage programmatique) -----------
+    def session_label(self, session):
+        if session is None:
+            return None
+        return self._label_for_client(getattr(session, "client_id", None))
+
+    def get_active_session(self):
+        with self._active_lock:
+            s = self.active_session
+        if s is not None and s.is_alive():
+            return s
+        return None
+
+    def snapshot_sessions(self):
+        """Liste structuree des sessions pour une interface de pilotage."""
+        with self._active_lock:
+            active_id = self.active_session.session_id if self.active_session else None
+        out = []
+        for i, s in enumerate(self._ordered_sessions(), 1):
+            label = self._label_for_client(s.client_id)
+            model = str(s.device_info.get("model", "-")) if isinstance(s.device_info, dict) else "-"
+            out.append({
+                "index": i,
+                "session": s,
+                "session_id": s.session_id,
+                "client_id": s.client_id,
+                "label": label,
+                "model": model,
+                "state": s.state,
+                "alive": s.is_alive(),
+                "is_active": s.session_id == active_id,
+                "addr": f"{s.addr[0]}:{s.addr[1]}" if s.addr else "-",
+                "connected_at": s.connected_at,
+                "last_activity": s.last_activity,
+            })
+        return out
+
+    def resolve_target_public(self, ref):
+        """Resout #index / label / prefixe sessionId ou clientId sans imprimer."""
+        return self._resolve_target(ref)
+
+    def control_select(self, ref):
+        session, err = self._resolve_target(ref)
+        if session is None:
+            return False, err or "Reference invalide"
+        if not session.is_alive():
+            return False, f"Session inactive: {session.session_id[:8]}"
+        with self._active_lock:
+            self.active_session = session
+            self._active_client_id = session.client_id
+        return True, session
+
+    def control_send(self, ref, command):
+        """Envoie une commande texte (ref None/'active' = terminal actif)."""
+        command = "" if command is None else str(command)
+        if not command.strip():
+            return False, "Commande vide"
+        if ref is None or str(ref).strip().lower() in ("", "active"):
+            session = self.get_active_session()
+            if session is None:
+                return False, ("Aucun terminal actif : choisis un client dans "
+                               "la liste ou utilise send <ref> <commande>.")
+        else:
+            session, err = self._resolve_target(str(ref))
+            if session is None:
+                return False, err or "Client introuvable"
+            if not session.is_alive():
+                return False, f"Session inactive: {session.session_id[:8]}"
+        if session.send_command(command):
+            return True, session
+        return False, "Echec d'envoi (session deconnectee ?)"
+
+    def control_broadcast(self, command):
+        """Envoie une commande a tous les clients ACTIVE. Retourne (sent, total)."""
+        command = "" if command is None else str(command)
+        if not command.strip():
+            return 0, 0
+        sessions = [s for s in self._ordered_sessions()
+                    if s.is_alive() and s.state == STATE_ACTIVE]
+        sent = 0
+        for s in sessions:
+            if s.send_command(command):
+                sent += 1
+        return sent, len(sessions)
+
+    def control_label(self, ref, label):
+        label = (label or "").strip()
+        if not self._LABEL_RE.match(label):
+            return False, ("Label invalide (commence par une lettre, "
+                           "lettres/chiffres/_/-, max 32).")
+        session, err = self._resolve_target(ref)
+        if session is None:
+            return False, err or "Client introuvable"
+        if not session.client_id:
+            return False, "Session sans clientId."
+        key = label.lower()
+        with self._labels_lock:
+            for old_key in [k for k, (cid, _d) in self._labels.items()
+                            if cid == session.client_id]:
+                self._labels.pop(old_key, None)
+            self._labels[key] = (session.client_id, label)
+        return True, session
+
+    def control_unlabel(self, label):
+        key = (label or "").strip().lower()
+        with self._labels_lock:
+            entry = self._labels.pop(key, None)
+        if entry is None:
+            return False, f"Label inconnu: {label}"
+        return True, f"Label '{entry[1]}' supprime (clientId={entry[0]})"
+
+    def control_disconnect(self, ref):
+        session, err = self._resolve_target(ref)
+        if session is None:
+            return False, err or "Client introuvable"
+        sid = session.session_id
+        tag = self._label_for_client(session.client_id) or (session.client_id or "?")[:8]
+        session.stop()
+        return True, f"Client [{tag}] deconnecte (session {sid[:8]})."
+
+    def control_logs(self, ref=None, max_lines=30, max_chars=3500):
+        if ref is None or str(ref).strip().lower() in ("", "active"):
+            session = self.get_active_session()
+            if session is None:
+                return False, "Aucun terminal actif."
+        else:
+            session, err = self._resolve_target(str(ref))
+            if session is None:
+                return False, err or "Client introuvable"
+        try:
+            lines = [f"[{ts}] {action}: {txt}"
+                     for ts, action, txt in list(session.history)[-max_lines:]]
+        except Exception:
+            lines = []
+        text = "\n".join(lines) if lines else "Aucun historique pour cette session."
+        if len(text) > max_chars:
+            text = "...\n" + text[-max_chars:]
+        return True, text
 
     # --- boucle CLI serveur -------------------------------------------------
     def cli_loop(self):

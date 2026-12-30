@@ -409,7 +409,11 @@ quelques secondes.
 
 | Fichier | Statut | Description |
 |---------|--------|-------------|
-| `multiclient_server.py` | **Nouveau** | `MultiClientServer`, `SessionManager`, `ClientSession`, `CommandRouter`, framing, reaper, logs, auth token. |
+| `multiclient_server.py` | **Nouveau** | `MultiClientServer`, `SessionManager`, `ClientSession`, `CommandRouter`, framing, reaper, logs, auth token. **[BOT]** listeners d'événements (`add_event_listener` : `response`, `file_saved`, `session_authenticated`, `session_closed`, `server_started/stopped`), API de contrôle (`snapshot_sessions`, `control_select/send/broadcast/label/unlabel/disconnect/logs`), `stop()` idempotent qui joint les threads pour permettre le redémarrage sur le même port. |
+| `telegram_control.py` | **Nouveau** | `ServerControl` : démarrage/arrêt/redémarrage du serveur TCP dans le même processus que le bot, sessions/terminal actif, commandes, labels, logs, broadcast, relais des événements serveur vers le bot. |
+| `ebolarat_bot.py` | **Nouveau** | Télécommande Telegram (`python-telegram-bot` 21, long polling) : menus inline pour toutes les commandes serveur/client, start/stop/restart du serveur, réception automatique des réponses et captures (découpage vidéo/audio > 45 Mo), allowlist d'IDs admin, état des chats persisté dans `bot_state.json`. Config via `.env` (voir `.env.example`). |
+| `media_splitter.py` | **Nouveau** | Préparation des fichiers pour Telegram : segments MP4 lisibles via ffmpeg/ffprobe si disponibles, sinon découpage binaire `.partNNN` + instructions de réassemblage ; nettoyage des dossiers temporaires. |
+| `test_bot_control.py` | **Nouveau** | Tests automatisés sans réseau Telegram : `ServerControl` (start/stop/restart, sessions, commandes, labels, broadcast, événements `response`/`file_saved`), `media_splitter`, helpers et tailles de `callback_data` du bot (35 assertions). |
 | `ebolarat.py` | **Modifié** | `--shell` lance `MultiClientServer` (multi-client par défaut). `--legacy` garde `get_shell` mono-client. Ajout de `--token`. |
 | `test_multiclient.py` | **Nouveau** | Test d'intégration automatisé (3 clients simulés + clients auto-reconnectés, 55 assertions : routage isolé, heartbeat, zombie/hello-nack, redémarrage serveur, sessions/labels/préfixes/`@`/`send`/`all`, sauvegarde `Dumps/Screenshot_*.png`). |
 | `utils.py` | **Modifié** | Build Gradle de `Android_Code` (JDK 17/SDK 34), injection IP/port/icône/`--token` dans `config.java` puis restauration. |
@@ -526,6 +530,48 @@ set EBOLARAT_RECONNECT_GRACE=10
 # Mode legacy mono-client (texte brut, ancien protocole)
 python ebolarat.py --shell --legacy -i <IP> -p <PORT>
 ```
+
+### Télécommande Telegram (bot + serveur embarqué)
+
+Le bot Telegram remplace le CLI pour piloter le serveur et les clients à distance
+(Windows ou Linux, aucun port entrant webhook : long polling sortant).
+
+1. Installer la dépendance : `pip install -r requirements-bot.txt`
+   (`python-telegram-bot>=21.11,<22`).
+2. Créer un bot avec **@BotFather** (`/newbot`) et récupérer le token.
+   Récupérer les IDs numériques des admins via **@userinfobot**.
+   Copier `.env.example` en `.env` et renseigner `TELEGRAM_BOT_TOKEN`,
+   `TELEGRAM_ADMIN_IDS` (et éventuellement `TELEGRAM_NOTIFY_CHAT_IDS`,
+   `EBOLARAT_TOKEN`, `EBOLARAT_PORT`, `EBOLARAT_AUTOSTART`,
+   `TELEGRAM_MAX_UPLOAD_MB`). Ne jamais committer `.env`.
+3. Vérifier la config : `python ebolarat_bot.py --check`
+4. Lancer : `python ebolarat_bot.py` (Windows et Linux). Le serveur TCP démarre
+   automatiquement (`EBOLARAT_AUTOSTART=1`) et reste contrôlable depuis les
+   boutons `📡 Serveur` (démarrer / arrêter / redémarrer). Le bot reste vivant
+   même serveur arrêté. `ebolarat.py --shell` reste disponible mais ne peut pas
+   écouter le même port en même temps.
+5. Dans Telegram : `/start`, `📱 Clients` pour choisir le client actif,
+   `⚙️ Commandes` pour toutes les commandes client, boutons de saisie pour les
+   arguments (`vibrate`, `takepic`, `startVideo`, commande libre, labels,
+   broadcast), champ texte libre pour le shell (bouton `🐚 Shell` puis
+   `⏹️ Quitter le shell`).
+   **Groupe** : désactiver le privacy mode du bot via @BotFather
+   (`/setprivacy` → `Disable`) pour qu'il reçoive les réponses texte de saisie,
+   ou utiliser des chats privés avec chaque admin.
+6. Captures : chaque image/screenshot/audio/vidéo sauvegardé dans `Dumps/` est
+   envoyé automatiquement dans le(s) chat(s) admin (`TELEGRAM_NOTIFY_CHAT_IDS`
+   s'il est défini, sinon tous les chats où un admin a parlé au bot).
+   Les vidéos/audios dépassant `TELEGRAM_MAX_UPLOAD_MB` (45 Mo par défaut,
+   marge sous la limite Bot API) sont découpés : segments MP4 lisibles avec
+   ffmpeg/ffprobe s'ils sont installés, sinon parties binaires `.partNNN` avec
+   commande de réassemblage dans la légende. Le fichier complet reste dans
+   `Dumps/`.
+
+Sécurité : allowlist stricte `TELEGRAM_ADMIN_IDS`, vérification de `from.id` sur
+chaque message/clic, token uniquement en variable d'environnement/`.env` non
+commité, journalisation des actions. `TELEGRAM_NOTIFY_SESSIONS=1` active les
+notifications de connexion/déconnexion (désactivé par défaut pour éviter le spam
+en cas de reconnexions fréquentes).
 
 #### VPS / accès depuis Internet
 

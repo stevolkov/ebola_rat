@@ -59,6 +59,18 @@ You must run Git bash with administrator privileges.
 
 See [MULTICLIENT.md](MULTICLIENT.md) for the multi-client server usage, authentication and VPS deployment.
 
+### Telegram remote control (bot + embedded server)
+
+Pilot the multi-client server and all clients from Telegram (Windows or Linux, no public port/webhook required):
+
+1. `pip install -r requirements-bot.txt` (`python-telegram-bot>=21.11,<22`).
+2. Create a bot with **@BotFather** (`/newbot`), get your numeric Telegram ID(s) with **@userinfobot**.
+3. Copy `.env.example` to `.env` (never committed) and fill `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_IDS` (comma-separated numeric IDs), optionally `TELEGRAM_NOTIFY_CHAT_IDS`, `EBOLARAT_TOKEN`, `EBOLARAT_HOST`, `EBOLARAT_PORT`, `EBOLARAT_AUTOSTART`, `TELEGRAM_MAX_UPLOAD_MB`, `TELEGRAM_NOTIFY_SESSIONS`.
+4. Check config: `python ebolarat_bot.py --check`. Run: `python ebolarat_bot.py`.
+5. In Telegram: `/start` opens inline menus — `📱 Clients` (select active client), `⚙️ Commandes` (all client commands with prompts for arguments, free command, shell mode), `📡 Serveur` (start/stop/restart TCP server, broadcast, labels, logs, bye), automatic notifications for every captured image/screenshot/audio/video.
+
+The bot embeds `ServerControl`/`MultiClientServer`: stopping the TCP server from Telegram does not stop the bot. `ebolarat.py --shell` still works but cannot bind the same port concurrently. In a Telegram **group**, disable the bot privacy mode via @BotFather (`/setprivacy` → Disable) so free-text prompts/shell input are received, or use private chats with each admin. Files larger than `TELEGRAM_MAX_UPLOAD_MB` (45 MB) are split: playable MP4 segments if `ffmpeg`/`ffprobe` are installed, otherwise binary `.partNNN` files with the reassembly command in the caption. Access is restricted to `TELEGRAM_ADMIN_IDS`; tokens stay in environment/`.env`.
+
 ### `build` mode
 
 ```
