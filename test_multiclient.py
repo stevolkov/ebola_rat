@@ -603,6 +603,68 @@ def main():
             check("terminal actif restaure sur la reconnexion Q",
                   server.get_active_session() is new_sess_q)
 
+        # --- 8quater. File de commandes persistee sur disque ---
+        print("\n[8quater] Persistance de la file de commandes en attente")
+        persist_file = os.path.join(tempfile.gettempdir(),
+                                    f"ebola_pending_test_{os.getpid()}.json")
+        try:
+            os.remove(persist_file)
+        except OSError:
+            pass
+        persist_port = free_port()
+        srv_p = ms.MultiClientServer(host="127.0.0.1", port=persist_port,
+                                     pending_file=persist_file)
+        srv_p2 = None
+        p_cli = None
+        try:
+            check("queue en attente acceptee", srv_p.queue_pending_command("device-P", "getIP"))
+            check("fichier de file cree", os.path.isfile(persist_file))
+            srv_p2 = ms.MultiClientServer(host="127.0.0.1", port=persist_port,
+                                          pending_file=persist_file)
+            check("commande rechargee apres redemarrage serveur",
+                  srv_p2.pending_command_count() == 1,
+                  f"count={srv_p2.pending_command_count()}")
+            srv_p2.start()
+            p_cli = FakeClient(persist_port, "device-P", "PModel")
+            p_cli.start()
+            cmds_p = p_cli.wait_for("cmd", 1, 4.0)
+            check("commande persistee livree apres hello-ack",
+                  any("getIP" in c for c in cmds_p), f"cmds={cmds_p}")
+            check("file vide apres livraison", srv_p2.pending_command_count() == 0)
+        finally:
+            if p_cli is not None:
+                p_cli.close()
+            if srv_p2 is not None:
+                try:
+                    srv_p2.stop()
+                except Exception:
+                    pass
+            try:
+                os.remove(persist_file)
+            except OSError:
+                pass
+
+        # --- 8quinquies. EBOLARAT_REQUIRE_TOKEN refuse le demarrage sans token ---
+        print("\n[8quinquies] EBOLARAT_REQUIRE_TOKEN=1 sans token")
+        old_require = ms.REQUIRE_TOKEN
+        ms.REQUIRE_TOKEN = True
+        srv_req = None
+        try:
+            srv_req = ms.MultiClientServer(host="127.0.0.1", port=free_port(), auth_token=None)
+            raised = False
+            try:
+                srv_req.start()
+            except RuntimeError:
+                raised = True
+            check("demarrage refuse sans token quand REQUIRE_TOKEN=1", raised)
+        finally:
+            ms.REQUIRE_TOKEN = old_require
+            if srv_req is not None and srv_req.sock is not None:
+                try:
+                    srv_req.stop()
+                except Exception:
+                    pass
+
         # --- 9. Arret / redemarrage serveur : reconnexion auto des clients ---
         print("\n[9] Arret puis redemarrage du serveur")
         for cl in (a, b, c, b2) + tuple(extra_clients):

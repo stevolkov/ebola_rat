@@ -39,11 +39,14 @@ def bind_error_message(host, port, exc):
 class ServerControl:
     """Controleur synchrone du serveur multiclient (utilise par le bot)."""
 
-    def __init__(self, host=DEFAULT_HOST, port=DEFAULT_PORT, auth_token=None):
+    def __init__(self, host=DEFAULT_HOST, port=DEFAULT_PORT, auth_token=None,
+                 pending_file=None):
         self.host = host
         self.port = int(port)
         self.auth_token = auth_token
-        self.server = MultiClientServer(host=host, port=self.port, auth_token=auth_token)
+        self.pending_file = pending_file
+        self.server = MultiClientServer(host=host, port=self.port, auth_token=auth_token,
+                                        pending_file=pending_file)
         self._lock = threading.RLock()
         self._running = False
         self._last_error = ""
@@ -132,12 +135,17 @@ class ServerControl:
             last_error = self._last_error
         sessions = self.sessions() if running else []
         active = self.active_session() if running else None
+        try:
+            pending = self.server.pending_command_count()
+        except Exception:
+            pending = 0
         return {
             "running": running,
             "host": self.host,
             "port": self.port,
             "last_error": last_error,
             "session_count": len(sessions),
+            "pending_commands": pending,
             "active": self._session_info(active, sessions) if active else None,
         }
 

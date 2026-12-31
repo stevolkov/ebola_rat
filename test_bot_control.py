@@ -156,6 +156,8 @@ def test_server_control():
         ok, msg = control.start()
         check("demarrage serveur", ok and control.running, msg)
         check("statut serveur", control.status()["running"] and control.status()["port"] == port)
+        check("statut expose les commandes en attente",
+              control.status().get("pending_commands") == 0, control.status())
 
         c1 = FakeClient(port, "botclient1", "FakePhone")
         c1.start()
@@ -321,13 +323,23 @@ def test_bot_helpers():
         check("bouton Notifications dans Messages et appels",
               "cmd:notifs" in comms_callbacks)
         orig_send = bot.control.send
+        orig_status = bot.control.status
         try:
             bot.control.send = lambda cmd: (True, "Commande mise en attente")
             ok_q, msg_q, kb_q = bot.send_command_to_active("getNotifications")
             check("commande mise en attente affichee",
                   ok_q and "attente" in msg_q and kb_q is None, msg_q)
+            bot.control.status = lambda: {
+                "running": True, "host": "0.0.0.0", "port": 3389,
+                "last_error": "", "session_count": 0, "pending_commands": 3,
+                "active": None,
+            }
+            txt_status = bot.server_status_text()
+            check("statut affiche le nombre de commandes en attente",
+                  "Commandes en attente : 3" in txt_status, txt_status)
         finally:
             bot.control.send = orig_send
+            bot.control.status = orig_status
     finally:
         bot.control.sessions = orig_sessions
         bot.control.active_session = orig_active
@@ -392,6 +404,12 @@ def test_bot_async_events():
                                 "text": "Localisation (position fraiche)\nLatitude : 3.848\nLongitude : 11.5021"})
         check("position envoyee comme epingle Telegram",
               locations and locations[-1] == (42, 3.848, 11.5021), locations)
+        sent.clear()
+        await bot.handle_event({"type": "pending_commands_flushed",
+                                "session": FakeSession(), "count": 2})
+        check("livraison de commandes en attente notifiee",
+              any(cid == 42 and "2 commande(s)" in (txt or "") for _, cid, txt in sent),
+              sent)
         sent.clear()
         tmp = tempfile.mkdtemp(prefix="ebola_bot_evt_")
         try:

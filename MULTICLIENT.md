@@ -585,6 +585,21 @@ Réseau : si `api.telegram.org` est lent/bloqué (fréquent sans VPN), définir
 Les timeouts réseau (`TimedOut`, `NetworkError`) sont retentés et un timeout sur
 `answer_callback_query` n'annule plus l'action du bouton.
 
+Robustesse (v23) : la file de commandes en attente est persistée dans
+`pending_commands.json` (à côté de `TELEGRAM_STATE_FILE`, surchargeable via
+`EBOLARAT_PENDING_CMD_FILE`) et rechargée au démarrage du bot ; `/status` affiche
+le nombre de commandes en attente et leur livraison est signalée dans le chat
+admin. Les appels `ServerControl` susceptibles de bloquer (envoi, diffusion,
+sélection, logs, arrêt/redémarrage) s'exécutent dans des threads de travail pour
+ne plus geler les boutons Telegram. Côté serveur, les écritures socket expirent
+après `EBOLARAT_SEND_TIMEOUT` (30 s par défaut, via `SO_SNDTIMEO` sans toucher à
+la lecture), chaque ping heartbeat est isolé par client, les transferts `.part`
+abandonnés sont supprimés après `EBOLARAT_FILE_TTL` (600 s), l'historique par
+session conserve jusqu'à `EBOLARAT_HISTORY_MAX_CHARS` (2000) caractères par
+entrée, le token est comparé à temps constant et `EBOLARAT_REQUIRE_TOKEN=1`
+refuse de démarrer si `EBOLARAT_TOKEN` est vide. Commande CLI `pending` pour
+afficher le nombre de commandes en attente.
+
 Sécurité : allowlist stricte `TELEGRAM_ADMIN_IDS`, vérification de `from.id` sur
 chaque message/clic, token uniquement en variable d'environnement/`.env` non
 commité, journalisation des actions. `TELEGRAM_NOTIFY_SESSIONS=1` active les

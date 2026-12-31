@@ -53,6 +53,7 @@ import traceback
 import base64
 import binascii
 import itertools
+import hmac
 import re
 from collections import deque
 from queue import Queue, Empty   # Empty encore importe pour compat si besoin
@@ -116,6 +117,40 @@ RECONNECT_GRACE = float(os.environ.get("EBOLARAT_RECONNECT_GRACE", "3"))
 # automatiquement des le hello-ack de la reconnexion suivante.
 PENDING_COMMAND_TTL = float(os.environ.get("EBOLARAT_PENDING_CMD_TTL", "120"))
 PENDING_COMMANDS_MAX = 20
+
+# [FIX v23] Robustesse reseau / stockage :
+# - SO_SNDTIMEO : un client qui ne lit plus ne doit pas bloquer indefiniment
+#   le thread appelant (sendall sans timeout apres le handshake) ;
+# - transferts partiels (.part) abandonnes : nettoyes apres FILE_TRANSFER_TTL ;
+# - historique : on conserve davantage que 500 caracteres par entree ;
+# - EBOLARAT_REQUIRE_TOKEN=1 : refuser de demarrer sans token (opt-in, pour ne
+#   pas casser les installations existantes ou le token est vide).
+SEND_TIMEOUT = float(os.environ.get("EBOLARAT_SEND_TIMEOUT", "30"))
+FILE_TRANSFER_TTL = float(os.environ.get("EBOLARAT_FILE_TTL", "600"))
+HISTORY_ENTRY_MAX_CHARS = int(os.environ.get("EBOLARAT_HISTORY_MAX_CHARS", "2000"))
+REQUIRE_TOKEN = (os.environ.get("EBOLARAT_REQUIRE_TOKEN", "").strip().lower()
+                 in ("1", "true", "yes", "on", "oui"))
+PART_SWEEP_INTERVAL = 60.0
+
+
+def _set_send_timeout(conn, seconds):
+    """Applique SO_SNDTIMEO (n'affecte que send*, pas recv* du thread lecteur).
+
+    Utilise l'option socket du noyau car conn.settimeout() est partage entre
+    les threads lecture et ecriture : le modifier ici perturberait le recv.
+    """
+    try:
+        if seconds is None or float(seconds) <= 0:
+            return
+        secs = max(1, int(float(seconds)))
+        if os.name == "nt":
+            # Windows attend un DWORD en millisecondes.
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, secs * 1000)
+        else:
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO,
+                            struct.pack("ll", secs, 0))
+    except Exception:
+        pass
 
 # [FIX] Verrou d'affichage : evite que les threads lecteurs ecrivent en meme temps
 #       que le prompt CLI (lignes melangees).
@@ -491,7 +526,10 @@ class ClientSession:
 
         # [FIX] Auth token optionnelle (env EBOLARAT_TOKEN ou --token)
         if self.server.auth_token:
-            if token != self.server.auth_token:
+            # [FIX v23] comparaison a temps constant
+            valid = (isinstance(token, str) and
+                     hmac.compare_digest(token, str(self.server.auth_token)))
+            if not valid:
                 self._send_error("hello-nack", "invalid token")
                 with _PRINT_LOCK:
                     print(stdOutput("warning") +
@@ -508,7 +546,8 @@ class ClientSession:
         #        legitime prouvee par token valide -> dans ce cas on kick l'ancienne)
         existing = self.manager.get_by_client(client_id)
         if existing and existing.session_id != self.session_id and existing.is_alive():
-            if self.server.auth_token and token == self.server.auth_token:
+            if (self.server.auth_token and isinstance(token, str) and
+                    hmac.compare_digest(token, str(self.server.auth_token))):
                 with _PRINT_LOCK:
                     print(stdOutput("warning") +
                           f"Reconnexion legitime de clientId={client_id} : kick ancienne session")
@@ -649,7 +688,8 @@ def _stdin_is_console():
 
 
 class MultiClientServer:
-    def __init__(self, host=DEFAULT_HOST, port=DEFAULT_PORT, auth_token=None):
+    def __init__(self, host=DEFAULT_HOST, port=DEFAULT_PORT, auth_token=None,
+                 pending_file=None):
         self.host = host
         self.port = port
         # [FIX] token auth optionnel : env EBOLARAT_TOKEN sinon pas d'auth (warning emis au start)
@@ -672,8 +712,12 @@ class MultiClientServer:
         self._active_client_id = None
         self._active_lock = threading.Lock()
         # [FIX v21] file de commandes en attente : (clientId, commande, timestamp)
+        # [FIX v23] persistee sur disque (optionnel) pour survivre au redemarrage.
         self._pending_commands = deque()
         self._pending_lock = threading.Lock()
+        self.pending_file = pending_file or os.environ.get("EBOLARAT_PENDING_CMD_FILE") or None
+        self._last_part_sweep = 0.0
+        self._load_pending_commands()
         # Labels utilisateur : alias (minuscule) -> (clientId, libelle affiche)
         # Le label est lie au clientId : il survit donc aux reconnexions du client.
         self._labels = {}
@@ -715,6 +759,70 @@ class MultiClientServer:
                 traceback.print_exc()
 
     # --- file de commandes en attente de reconnexion ------------------------
+    def _load_pending_commands(self):
+        """[FIX v23] Recharge la file persistee (TTL respecte) au demarrage."""
+        if not self.pending_file:
+            return
+        try:
+            if not os.path.isfile(self.pending_file):
+                return
+            with open(self.pending_file, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, list):
+                return
+            now = time.time()
+            items = []
+            for entry in data:
+                if not isinstance(entry, dict):
+                    continue
+                cid = str(entry.get("client_id") or "")
+                cmd = str(entry.get("command") or "")
+                try:
+                    ts = float(entry.get("ts", 0))
+                except (TypeError, ValueError):
+                    continue
+                if not cid or not cmd.strip():
+                    continue
+                if now - ts > PENDING_COMMAND_TTL:
+                    continue
+                items.append((cid, cmd, ts))
+            items.sort(key=lambda x: x[2])
+            if items:
+                with self._pending_lock:
+                    for item in items[-PENDING_COMMANDS_MAX:]:
+                        self._pending_commands.append(item)
+                print(stdOutput("info") +
+                      f"{len(items[-PENDING_COMMANDS_MAX:])} commande(s) en attente "
+                      f"rechargee(s) depuis {self.pending_file}")
+        except Exception as e:
+            print(stdOutput("warning") + f"File de commandes en attente illisible: {e}")
+
+    def _save_pending_commands_locked(self):
+        """Ecrit la file atomiquement. A appeler avec _pending_lock tenu."""
+        if not self.pending_file:
+            return
+        try:
+            parent = os.path.dirname(os.path.abspath(self.pending_file))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = f"{self.pending_file}.tmp"
+            payload = [{"client_id": cid, "command": cmd, "ts": ts}
+                       for cid, cmd, ts in self._pending_commands]
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False)
+            os.replace(tmp, self.pending_file)
+        except Exception as e:
+            print(stdOutput("warning") +
+                  f"Sauvegarde commandes en attente impossible: {e}")
+
+    def _prune_pending_locked(self, now):
+        changed = False
+        while (self._pending_commands and
+               now - self._pending_commands[0][2] > PENDING_COMMAND_TTL):
+            self._pending_commands.popleft()
+            changed = True
+        return changed
+
     def queue_pending_command(self, client_id, command):
         """[FIX v21] Met une commande en attente pour un client (TTL 120 s)."""
         command = "" if command is None else str(command)
@@ -722,19 +830,19 @@ class MultiClientServer:
             return False
         now = time.time()
         with self._pending_lock:
-            while (self._pending_commands and
-                   now - self._pending_commands[0][2] > PENDING_COMMAND_TTL):
-                self._pending_commands.popleft()
+            self._prune_pending_locked(now)
             if len(self._pending_commands) >= PENDING_COMMANDS_MAX:
                 self._pending_commands.popleft()
             self._pending_commands.append((client_id, command, now))
+            self._save_pending_commands_locked()
         return True
 
     def pending_command_count(self):
         now = time.time()
         with self._pending_lock:
-            return sum(1 for (_cid, _cmd, ts) in self._pending_commands
-                       if now - ts <= PENDING_COMMAND_TTL)
+            if self._prune_pending_locked(now):
+                self._save_pending_commands_locked()
+            return len(self._pending_commands)
 
     def flush_pending_commands(self, session):
         """[FIX v21] Envoie au client qui vient de se reconnecter les commandes
@@ -753,6 +861,7 @@ class MultiClientServer:
                 else:
                     keep.append((cid, cmd, ts))
             self._pending_commands = keep
+            self._save_pending_commands_locked()
         sent = 0
         for idx, cmd in enumerate(to_send):
             if session.send_command(cmd):
@@ -767,10 +876,17 @@ class MultiClientServer:
                 print(stdOutput("info") +
                       f"{sent} commande(s) en attente envoyee(s) apres reconnexion "
                       f"clientId={session.client_id}")
+            self._emit_event({"type": "pending_commands_flushed",
+                              "session": session, "count": sent})
         return sent
 
     # --- lancement / arret --------------------------------------------------
     def start(self):
+        # [FIX v23] option stricte : refuser de demarrer sans token partage.
+        if REQUIRE_TOKEN and not self.auth_token:
+            raise RuntimeError(
+                "EBOLARAT_REQUIRE_TOKEN=1 mais EBOLARAT_TOKEN n'est pas defini "
+                "(definissez un token identique cote serveur et dans l'APK).")
         new_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             new_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -874,6 +990,9 @@ class MultiClientServer:
                 conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             except Exception:
                 pass
+            # [FIX v23] timeout d'ecriture noyau : un client qui ne lit plus
+            # (Wi-Fi fige, app gelee) ne bloque pas indefiniment sendall().
+            _set_send_timeout(conn, SEND_TIMEOUT)
 
             try:
                 session = ClientSession(conn, addr, self.manager, self)
@@ -890,22 +1009,69 @@ class MultiClientServer:
                 continue
 
     # --- reaper d'inactivite -------------------------------------------------
+    def _cleanup_stale_transfers(self, now):
+        """[FIX v23] Ferme et supprime les transferts partiels abandonnes."""
+        for session in self.manager.list_sessions():
+            with session._file_lock:
+                stale = [tid for tid, st in session.file_transfers.items()
+                         if now - st.get("updated", now) > FILE_TRANSFER_TTL]
+                for tid in stale:
+                    st = session.file_transfers.pop(tid, None)
+                    if not st:
+                        continue
+                    try:
+                        st["fh"].close()
+                    except Exception:
+                        pass
+                    try:
+                        os.remove(st["tmp"])
+                    except Exception:
+                        pass
+                    with _PRINT_LOCK:
+                        print(stdOutput("warning") +
+                              f"Transfert partiel abandonne supprime: {st['tmp']}")
+
+    def _sweep_orphan_parts(self, now):
+        """[FIX v23] Supprime les fichiers .<...>.part orphelins trop vieux."""
+        try:
+            if not os.path.isdir(DUMP_DIR):
+                return
+            for name in os.listdir(DUMP_DIR):
+                if not (name.startswith(".") and name.endswith(".part")):
+                    continue
+                path = os.path.join(DUMP_DIR, name)
+                try:
+                    if now - os.path.getmtime(path) > FILE_TRANSFER_TTL:
+                        os.remove(path)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
     def _reaper_loop(self):
         """Ferme periodiquement les sessions sans activite (timeout)."""
         while not self._stop.is_set():
             if self._stop.wait(5.0):
                 break
-            now = time.time()
-            for session in self.manager.list_sessions():
-                if not session.is_alive():
-                    continue
-                # Un client en attente de handshake est deja borne par HANDSHAKE_TIMEOUT.
-                if now - session.last_activity > self.idle_timeout:
-                    with _PRINT_LOCK:
-                        print(stdOutput("warning") +
-                              f"Timeout inactivite ({int(self.idle_timeout)}s) : "
-                              f"fermeture session={session.session_id} clientId={session.client_id}")
-                    session.stop()
+            try:
+                now = time.time()
+                self._cleanup_stale_transfers(now)
+                if now - self._last_part_sweep >= PART_SWEEP_INTERVAL:
+                    self._last_part_sweep = now
+                    self._sweep_orphan_parts(now)
+                for session in self.manager.list_sessions():
+                    if not session.is_alive():
+                        continue
+                    # Un client en attente de handshake est deja borne par HANDSHAKE_TIMEOUT.
+                    if now - session.last_activity > self.idle_timeout:
+                        with _PRINT_LOCK:
+                            print(stdOutput("warning") +
+                                  f"Timeout inactivite ({int(self.idle_timeout)}s) : "
+                                  f"fermeture session={session.session_id} clientId={session.client_id}")
+                        session.stop()
+            except Exception as e:
+                # [FIX v23] une erreur de nettoyage ne doit pas tuer le reaper
+                print(stdOutput("error") + f"Reaper erreur: {e}")
 
     # --- heartbeat ping/pong -------------------------------------------------
     def _heartbeat_loop(self):
@@ -916,15 +1082,24 @@ class MultiClientServer:
         """
         last_ping = 0.0
         while not self._stop.is_set():
-            interval = max(0.1, float(HEARTBEAT_INTERVAL))
-            now = time.time()
-            if now - last_ping >= interval:
-                for session in self.manager.list_sessions():
-                    if session.state == STATE_ACTIVE and session.is_alive():
-                        session.send_ping()
-                last_ping = now
+            try:
+                interval = max(0.1, float(HEARTBEAT_INTERVAL))
+                now = time.time()
+                if now - last_ping >= interval:
+                    for session in self.manager.list_sessions():
+                        if session.state == STATE_ACTIVE and session.is_alive():
+                            # [FIX v23] isole chaque client : une erreur sur l'un
+                            # n'empeche pas les pings des autres.
+                            try:
+                                session.send_ping()
+                            except Exception as e:
+                                print(stdOutput("error") +
+                                      f"Heartbeat erreur session={session.session_id}: {e}")
+                    last_ping = now
+            except Exception as e:
+                print(stdOutput("error") + f"Heartbeat boucle erreur: {e}")
             # attente reactive (arret rapide) meme si interval est grand
-            self._stop.wait(min(1.0, interval))
+            self._stop.wait(min(1.0, max(0.1, float(HEARTBEAT_INTERVAL))))
 
     # --- reception de frame -------------------------------------------------
     def on_frame_received(self, session, header, payload):
@@ -965,19 +1140,24 @@ class MultiClientServer:
                     if os.path.exists(final_path):
                         final_path = os.path.join(
                             DUMP_DIR, f"{kind}_{safe_cid}_{timestr}_{tid[:6]}{ext}")
-                    tmp_path = os.path.join(DUMP_DIR, f".{tid}.part")
+                    # [FIX v23] prefixe sessionId : deux clients ne peuvent plus
+                    # ecraser le meme fichier temporaire pour un id identique.
+                    tmp_path = os.path.join(
+                        DUMP_DIR, f".{session.session_id[:8]}_{tid}.part")
                     fh = open(tmp_path, "wb")
                 except OSError as e:
                     print(stdOutput("error") + f"file-chunk ouverture impossible: {e}")
                     return
                 st = {"fh": fh, "tmp": tmp_path, "final": final_path,
-                      "kind": kind, "received": 0, "total": total, "size": 0}
+                      "kind": kind, "received": 0, "total": total, "size": 0,
+                      "updated": time.time()}
                 session.file_transfers[tid] = st
             try:
                 st["fh"].write(data)
                 st["fh"].flush()
                 st["received"] += 1
                 st["size"] += len(data)
+                st["updated"] = time.time()
             except Exception as e:
                 print(stdOutput("error") + f"file-chunk ecriture impossible: {e}")
                 try:
@@ -1019,7 +1199,8 @@ class MultiClientServer:
         }.get(kind.lower(), "file")
         txt = f"[{kind.lower()} sauvegarde: {st['final']} ({st['size']} octets)]"
         try:
-            session.history.append((time.strftime("%H:%M:%S"), action_label, txt[:500]))
+            session.history.append((time.strftime("%H:%M:%S"), action_label,
+                                    txt[:HISTORY_ENTRY_MAX_CHARS]))
         except Exception:
             pass
         with _PRINT_LOCK:
@@ -1082,7 +1263,8 @@ class MultiClientServer:
         # Windows, stdout ferme, caractere exotique...) est capturee : elle ne
         # doit jamais remonter au thread lecteur et fermer la session.
         try:
-            session.history.append((time.strftime("%H:%M:%S"), action, txt[:500]))
+            session.history.append((time.strftime("%H:%M:%S"), action,
+                                    txt[:HISTORY_ENTRY_MAX_CHARS]))
         except Exception:
             pass
 
@@ -1604,6 +1786,12 @@ class MultiClientServer:
             else:
                 print(stdOutput("info") + "Aucun terminal actif.")
 
+        elif verb == "pending":
+            n = self.pending_command_count()
+            extra = f" (fichier: {self.pending_file})" if self.pending_file else ""
+            print(stdOutput("info") +
+                  f"{n} commande(s) en attente de reconnexion (TTL {int(PENDING_COMMAND_TTL)}s){extra}.")
+
         elif verb == "raw":
             # [FIX] force l'envoi d'une commande reservee (ex: help, clear, exit) au client
             if not arg:
@@ -1669,6 +1857,7 @@ Commandes serveur (mode multiclient):
   bye <ref>                 Deconnecte un client (#n, label, sessionId, prefixe)
   bye client <clientId>     Deconnecte un client par clientId
   active                    Affiche le terminal actuellement actif
+  pending                   Nombre de commandes en attente de reconnexion client
   logs <ref>|active         Historique isole d'une session (logs client <clientId> aussi)
   raw <commande>            Force l'envoi d'une commande reservee (help, clear, exit...) au client actif
   clear                     Efface l'ecran
@@ -1707,6 +1896,9 @@ if __name__ == "__main__":
         print(stdOutput("error") +
               f"Impossible d'ecouter sur {args.host}:{args.port}: {e} "
               "(sur un VPS derriere NAT, utilisez --host 0.0.0.0)")
+        raise SystemExit(1)
+    except RuntimeError as e:
+        print(stdOutput("error") + str(e))
         raise SystemExit(1)
     try:
         srv.cli_loop()

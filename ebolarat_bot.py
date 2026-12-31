@@ -143,6 +143,7 @@ class BotConfig:
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
     notify_sessions: bool = False
     state_file: Path = BASE_DIR / "bot_state.json"
+    pending_file: Path = None
     proxy_url: str = ""
 
 
@@ -221,6 +222,8 @@ def load_config():
     except ValueError:
         raise ValueError("TELEGRAM_MAX_UPLOAD_MB invalide")
     state_path = Path(os.environ.get("TELEGRAM_STATE_FILE", str(BASE_DIR / "bot_state.json")))
+    pending_path = Path(os.environ.get(
+        "EBOLARAT_PENDING_CMD_FILE", str(state_path.with_name("pending_commands.json"))))
     return BotConfig(
         token=token,
         admin_ids=admin_ids,
@@ -232,6 +235,7 @@ def load_config():
         max_upload_bytes=max_mb * 1024 * 1024,
         notify_sessions=_env_bool("TELEGRAM_NOTIFY_SESSIONS", False),
         state_file=state_path,
+        pending_file=pending_path,
         proxy_url=(os.environ.get("TELEGRAM_PROXY_URL")
                    or os.environ.get("HTTPS_PROXY")
                    or os.environ.get("https_proxy") or "").strip(),
@@ -322,11 +326,13 @@ class EbolaBot:
     def __init__(self, config):
         self.config = config
         self.control = ServerControl(
-            host=config.host, port=config.port, auth_token=config.auth_token)
+            host=config.host, port=config.port, auth_token=config.auth_token,
+            pending_file=getattr(config, "pending_file", None))
         self.state = BotState(config.state_file)
         self.loop = None
         self.queue = None
         self.app = None
+        self._dispatcher_task = None
         self.pending = {}            # (chat_id, user_id) -> (action, extra)
         self.shell_session_id = None
         self.control.add_listener(self._on_server_event)
@@ -567,6 +573,7 @@ class EbolaBot:
         lines.append("Serveur : " + ("démarré" if st["running"] else "arrêté"))
         lines.append(f"Écoute : {st['host']}:{st['port']}")
         lines.append(f"Clients connectés : {st['session_count']}")
+        lines.append(f"Commandes en attente : {st.get('pending_commands', 0)}")
         active = st.get("active")
         if active:
             label = active.get("label") or active.get("model") or (active.get("client_id") or "?")[:8]
@@ -752,7 +759,9 @@ class EbolaBot:
     async def execute_client_command(self, query, command):
         """Commande lancee depuis un bouton de menu : reponse dans un nouveau
         message, le menu reste ouvert pour enchainer les actions."""
-        ok, text, kb = self.send_command_to_active(command)
+        # [FIX v23] l'acces socket/control peut bloquer (SO_SNDTIMEO 30 s) :
+        # hors de la boucle asyncio pour ne pas geler tout le bot.
+        ok, text, kb = await asyncio.to_thread(self.send_command_to_active, command)
         target = query.message
         if target is not None:
             await self.reply(target, text, kb)
@@ -790,7 +799,7 @@ class EbolaBot:
         if self.shell_session_id:
             active = self.control.active_session()
             if active and active.session_id == self.shell_session_id:
-                ok, res = self.control.send(text)
+                ok, res = await asyncio.to_thread(self.control.send, text)
                 if not ok:
                     await self.reply(message, self.friendly_error(res), self.kb_shell())
                 return
@@ -800,7 +809,7 @@ class EbolaBot:
                              "Le serveur est arrêté. Ouvrez Serveur pour le démarrer.",
                              self.kb_back("menu:server", "Ouvrir Serveur"))
             return
-        ok, msg, kb = self.send_command_to_active(text)
+        ok, msg, kb = await asyncio.to_thread(self.send_command_to_active, text)
         await self.reply(message, msg, kb)
 
     async def handle_pending(self, update, action, extra, text,
@@ -823,7 +832,8 @@ class EbolaBot:
                     "Nombre invalide. Envoyez un nombre entre 1 et 10.",
                     self.cancel_keyboard())
                 return
-            ok, res, kb = self.send_command_to_active(f"vibrate {n}")
+            ok, res, kb = await asyncio.to_thread(
+                self.send_command_to_active, f"vibrate {n}")
             await self.finish_prompt(chat_id, prompt_msg_id, res, kb)
         elif action in ("takepic", "startvideo"):
             try:
@@ -838,13 +848,13 @@ class EbolaBot:
                     self.cancel_keyboard())
                 return
             cmd = f"takepic {cam}" if action == "takepic" else f"startVideo {cam}"
-            ok, res, kb = self.send_command_to_active(cmd)
+            ok, res, kb = await asyncio.to_thread(self.send_command_to_active, cmd)
             await self.finish_prompt(chat_id, prompt_msg_id, res, kb)
         elif action == "raw":
-            ok, res, kb = self.send_command_to_active(text)
+            ok, res, kb = await asyncio.to_thread(self.send_command_to_active, text)
             await self.finish_prompt(chat_id, prompt_msg_id, res, kb)
         elif action == "broadcast":
-            sent, total, msg = self.control.broadcast(text)
+            sent, total, msg = await asyncio.to_thread(self.control.broadcast, text)
             if total == 0:
                 out = "Aucun client connecté : commande non envoyée."
             else:
@@ -859,15 +869,15 @@ class EbolaBot:
                                              "Aucun client sélectionné.")
                     return
                 ref = active.session_id
-            ok, res = self.control.label(ref, text)
+            ok, res = await asyncio.to_thread(self.control.label, ref, text)
             out = res if ok else "Impossible de nommer le client : " + str(res)
             await self.finish_prompt(chat_id, prompt_msg_id, out)
         elif action == "unlabel":
-            ok, res = self.control.unlabel(text)
+            ok, res = await asyncio.to_thread(self.control.unlabel, text)
             out = res if ok else "Impossible de supprimer ce nom : " + str(res)
             await self.finish_prompt(chat_id, prompt_msg_id, out)
         elif action == "bye_ref":
-            ok, res = self.control.disconnect(text)
+            ok, res = await asyncio.to_thread(self.control.disconnect, text)
             out = res if ok else "Impossible de déconnecter ce client : " + self.friendly_error(res)
             await self.finish_prompt(chat_id, prompt_msg_id, out)
         else:
@@ -962,7 +972,7 @@ class EbolaBot:
                     "Aucun client sélectionné.\nOuvrez Clients pour choisir un appareil.",
                     self.kb_sessions())
                 return
-            ok, res = self.control.logs(None)
+            ok, res = await asyncio.to_thread(self.control.logs, None)
             text = res if ok else "Impossible de lire le journal : " + self.friendly_error(res)
             await self.answer(query, "Journal du client actif\n\n" + text[:3500], self.kb_main())
             return
@@ -973,7 +983,7 @@ class EbolaBot:
         # --- sélection client ---
         if data.startswith("use:"):
             sid = data.split(":", 1)[1]
-            ok, res = self.control.select(sid)
+            ok, res = await asyncio.to_thread(self.control.select, sid)
             if ok:
                 self.shell_session_id = None
                 await self.answer(
@@ -995,7 +1005,7 @@ class EbolaBot:
                 await self.answer(query, "Commande inconnue.", self.kb_commands())
                 return
             if key == "shell_quit":
-                ok, text, kb = self.send_command_to_active(cmd)
+                ok, text, kb = await asyncio.to_thread(self.send_command_to_active, cmd)
                 await self.answer(query, text)
                 return
             await self.execute_client_command(query, cmd)
@@ -1042,7 +1052,7 @@ class EbolaBot:
             if active is None:
                 await self.answer(query, "Aucun client sélectionné.", self.kb_sessions())
                 return
-            self.control.disconnect(active.session_id)
+            await asyncio.to_thread(self.control.disconnect, active.session_id)
             self.shell_session_id = None
             await self.answer(query, "Client déconnecté.\n\n" + self.sessions_text(),
                               self.kb_sessions())
@@ -1155,6 +1165,18 @@ class EbolaBot:
             if self.config.notify_sessions and session is not None and session.client_id:
                 await self.send_text_to_targets(
                     f"Client déconnecté : {self.control.describe(session)}")
+        elif etype == "pending_commands_flushed":
+            # [FIX v23] les commandes mises en attente pendant une coupure
+            # viennent d'etre livrees : on le signale dans le chat admin.
+            session = event.get("session")
+            try:
+                count = int(event.get("count", 0) or 0)
+            except (TypeError, ValueError):
+                count = 0
+            if count > 0:
+                await self.send_text_to_targets(
+                    f"{count} commande(s) en attente envoyée(s) à "
+                    f"{self.control.describe(session)}.")
 
     async def send_location_to_targets(self, lat, lon):
         targets = self.target_chat_ids()
@@ -1317,7 +1339,10 @@ class EbolaBot:
         self.app = application
         self.loop = asyncio.get_running_loop()
         self.queue = asyncio.Queue()
-        application.create_task(self.event_dispatcher(application))
+        # [FIX v23] tache geree par la boucle asyncio (pas de warning PTB
+        # Application.create_task hors cycle) et annulee proprement a l'arret.
+        self._dispatcher_task = asyncio.create_task(
+            self.event_dispatcher(application), name="ebola-event-dispatcher")
         try:
             me = await application.bot.get_me()
             LOG.info("Bot Telegram actif: @%s (admins=%s)", me.username,
@@ -1331,6 +1356,16 @@ class EbolaBot:
                 LOG.error(msg)
 
     async def post_shutdown(self, application):
+        task = self._dispatcher_task
+        self._dispatcher_task = None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
         try:
             if self.control.running:
                 await asyncio.to_thread(self.control.stop)

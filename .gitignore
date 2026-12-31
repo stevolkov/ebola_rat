@@ -1,4 +1,4 @@
-/__pycache__
+__pycache__/
 /Dumps
 /karma.apk
 /test.py
@@ -7,3 +7,9 @@ Compiled_apk
 .env
 bot_state.json
 bot_state.json.tmp
+pending_commands.json
+pending_commands.json.tmp
+Android_Code/.gradle/
+Android_Code/build/
+Android_Code/app/build/
+Android_Code/local.properties
