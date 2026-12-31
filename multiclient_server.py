@@ -890,7 +890,13 @@ class MultiClientServer:
                 "(definissez un token identique cote serveur et dans l'APK).")
         new_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            new_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            # [FIX v23.2] Sous Windows, SO_REUSEADDR autorise DEUX processus a
+            # ecouter le meme port (le second volait silencieusement des
+            # connexions). SO_EXCLUSIVEADDRUSE rend le conflit explicite.
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                new_sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                new_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             new_sock.bind((self.host, self.port))
             new_sock.listen(128)
         except Exception:
