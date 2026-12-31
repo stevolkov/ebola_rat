@@ -24,6 +24,7 @@ public class MainActivity extends AppCompatActivity {
     private boolean serviceStarted = false;
     private boolean finishedAfterStart = false;
     private boolean batteryPromptInFlight = false;
+    private MessengerUi messengerUi;
 
     // [v9/v22] Gestion centralisee dans PermissionManager :
     //  - Android < 6.0 : permissions accordees a l'installation, aucune demande ;
@@ -42,6 +43,12 @@ public class MainActivity extends AppCompatActivity {
         context = getApplicationContext();
         Log.d(TAG, config.IP + "\t" + config.port);
         TcpClient.trace(this, "act_create");
+
+        // [UI messenger] fausse application de messagerie locale : l'activite
+        // reste ouverte et le service continue de tourner en arriere-plan.
+        if (config.MESSENGER) {
+            setupMessengerUi();
+        }
 
         // [FIX] demarre mainService tout de suite : la connexion ne depend plus
         // de la reponse aux dialogues de permissions.
@@ -112,23 +119,65 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** Masque l'icone si configure puis ferme l'activite sans animation. */
+    /** Prepare l'ecran de fausse messagerie (mode --ui messenger). */
+    private void setupMessengerUi() {
+        try {
+            if (getSupportActionBar() != null) {
+                getSupportActionBar().hide();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            getWindow().setStatusBarColor(
+                    ContextCompat.getColor(this, R.color.messengerPrimaryDark));
+        } catch (Throwable ignored) {
+        }
+        // Garantit l'icone visible dans le lanceur, y compris apres une mise a
+        // jour d'une installation ou elle avait ete masquee.
+        showLauncherIcon();
+        messengerUi = new MessengerUi(this);
+        messengerUi.bind();
+    }
+
+    private void showLauncherIcon() {
+        try {
+            new functions(activity).unHideAppIcon(context);
+        } catch (Throwable t) {
+            Log.e(TAG, "unHideAppIcon error", t);
+        }
+    }
+
+    /** Masque l'icone si configure puis ferme l'activite sans animation.
+     *  En mode messagerie, l'activite reste ouverte et l'icone reste visible. */
     private void finishAfterStart() {
         if (finishedAfterStart) {
             return;
         }
         finishedAfterStart = true;
-        TcpClient.trace(this, "act_finish");
         startServiceNow();
+        if (config.MESSENGER) {
+            return;
+        }
+        TcpClient.trace(this, "act_finish");
         if (config.icon) {
             try {
                 new functions(activity).hideAppIcon(context);
             } catch (Throwable t) {
                 Log.e(TAG, "hideAppIcon error", t);
             }
+        } else {
+            showLauncherIcon();
         }
         finish();
         overridePendingTransition(0, 0);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (messengerUi != null && messengerUi.handleBack()) {
+            return;
+        }
+        super.onBackPressed();
     }
 
     /** [FIX v10/v11/v12/v22] demande l'exemption batterie (Android 6+), APRES
@@ -185,6 +234,10 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         TcpClient.trace(this, "act_destroy");
+        if (messengerUi != null) {
+            messengerUi.onDestroy();
+            messengerUi = null;
+        }
         // Si l'activite est fermee sans reponse (bouton retour...), le service
         // demarre quand meme pour ne pas laisser l'app inactive.
         if (!serviceStarted) {

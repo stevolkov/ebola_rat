@@ -19,7 +19,7 @@ clearDirec()
 #                        - By stevolkov
 
 
-parser = argparse.ArgumentParser(usage="%(prog)s [--build] [--shell] [-i <IP> -p <PORT> -o <apk name>] [--legacy]")
+parser = argparse.ArgumentParser(usage="%(prog)s [--build] [--shell] [-i <IP> -p <PORT> -o <apk name>] [--app-name <name>] [--app-icon <image>] [--ui classic|messenger] [--legacy]")
 parser.add_argument('--build', help='For Building the apk', action='store_true')
 parser.add_argument('--shell', help='For getting the Interpreter (multi-client by default)', action='store_true')
 parser.add_argument('--legacy', help='Use legacy mono-client shell (get_shell)', action='store_true')
@@ -29,6 +29,12 @@ parser.add_argument('-p', '--port', metavar="<Port>", type=str,
                     help='Build: port du serveur. Shell: port local d\'ecoute (defaut 3389)')
 parser.add_argument('-o', '--output', metavar="<Apk Name>", type=str, help='Enter the apk Name')
 parser.add_argument('-icon', '--icon', help='Visible Icon', action='store_true')
+parser.add_argument('--app-name', metavar="<NAME>", type=str,
+                    help="Build: nom affiche de l'application (defaut: Google Service Framework)")
+parser.add_argument('--app-icon', metavar="<IMAGE>", type=str,
+                    help='Build: icone personnalisee (PNG/JPG) pour tous les lanceurs')
+parser.add_argument('--ui', metavar="<UI>", choices=['classic', 'messenger'], default=None,
+                    help='Build: interface de lancement (classic par defaut, messenger = fausse messagerie)')
 parser.add_argument('--token', metavar="<TOKEN>", type=str,
                     help='Shared secret attendu dans hello (defaut: env EBOLARAT_TOKEN)')
 args = parser.parse_args()
@@ -68,7 +74,8 @@ if float(platform.python_version()[:3]) < 3.6 and float(platform.python_version(
 if args.build:
     icon = True if args.icon else None
     if args.ip and args.port:
-        if not build(args.ip, args.port, args.output, icon=icon, token=args.token):
+        if not build(args.ip, args.port, args.output, icon=icon, token=args.token,
+                     app_name=args.app_name, app_icon=args.app_icon, ui=args.ui):
             sys.exit(1)
     else:
         print(stdOutput("error") + "\033[1mArguments Missing")

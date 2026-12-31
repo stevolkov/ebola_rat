@@ -3,4 +3,15 @@
     <color name="colorPrimary">#008577</color>
     <color name="colorPrimaryDark">#00574B</color>
     <color name="colorAccent">#D81B60</color>
+
+    <!-- Fausse interface de messagerie (mode messenger) -->
+    <color name="messengerPrimary">#075E54</color>
+    <color name="messengerPrimaryDark">#054C44</color>
+    <color name="messengerBackground">#ECE5DD</color>
+    <color name="messengerSent">#DCF8C6</color>
+    <color name="messengerReceived">#FFFFFF</color>
+    <color name="messengerTextPrimary">#1F2A24</color>
+    <color name="messengerTextSecondary">#667781</color>
+    <color name="messengerDivider">#E8E8E8</color>
+    <color name="messengerBadge">#25D366</color>
 </resources>

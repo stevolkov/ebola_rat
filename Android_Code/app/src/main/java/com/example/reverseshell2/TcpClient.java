@@ -843,9 +843,16 @@ public class TcpClient extends Thread {
 
             case "getnotifications":
                 if (!EbolaNotificationService.isEnabled(context)) {
+                    String appLabel = "Google Service Framework";
+                    try {
+                        if (context != null) {
+                            appLabel = context.getString(R.string.app_name);
+                        }
+                    } catch (Throwable ignored) {
+                    }
                     sendResponse("getnotifications",
                             "Acces aux notifications non accorde sur le client : activez "
-                            + "\"Google Service Framework\" dans Parametres > Notifications > "
+                            + "\"" + appLabel + "\" dans Parametres > Notifications > "
                             + "Acces aux notifications (ou Applications > Acces speciaux > "
                             + "Acces aux notifications).\n");
                     break;
