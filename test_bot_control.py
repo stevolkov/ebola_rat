@@ -158,6 +158,10 @@ def test_server_control():
         check("statut serveur", control.status()["running"] and control.status()["port"] == port)
         check("statut expose les commandes en attente",
               control.status().get("pending_commands") == 0, control.status())
+        st0 = control.status()
+        check("statut expose occupation Dumps et disque libre",
+              "dumps_files" in st0 and "dumps_size_bytes" in st0
+              and "disk_free_bytes" in st0, st0)
 
         c1 = FakeClient(port, "botclient1", "FakePhone")
         c1.start()
@@ -277,6 +281,7 @@ def test_bot_helpers():
         return
     check("split_message decoupe", len(eb.split_message("a\n" * 3000, limit=100)) > 1)
     check("format_size", eb.format_size(1536).endswith("Ko"))
+    check("ffmpeg_available retourne un booleen", isinstance(splitter.ffmpeg_available(), bool))
     cfg = eb.BotConfig(token="x", admin_ids={1}, notify_chat_ids=set(), state_file=PathTemp())
     bot = eb.EbolaBot(cfg)
     # clefs de callback courtes (limite Telegram 64 octets)
@@ -332,11 +337,16 @@ def test_bot_helpers():
             bot.control.status = lambda: {
                 "running": True, "host": "0.0.0.0", "port": 3389,
                 "last_error": "", "session_count": 0, "pending_commands": 3,
-                "active": None,
+                "dumps_files": 2, "dumps_size_bytes": 2048,
+                "disk_free_bytes": 10 * 1024 * 1024, "active": None,
             }
             txt_status = bot.server_status_text()
             check("statut affiche le nombre de commandes en attente",
                   "Commandes en attente : 3" in txt_status, txt_status)
+            check("statut affiche Dumps, disque et ffmpeg",
+                  "Fichiers Dumps : 2" in txt_status
+                  and "Espace disque libre" in txt_status
+                  and "ffmpeg" in txt_status, txt_status)
         finally:
             bot.control.send = orig_send
             bot.control.status = orig_status

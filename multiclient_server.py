@@ -55,6 +55,7 @@ import binascii
 import itertools
 import hmac
 import re
+import shutil
 from collections import deque
 from queue import Queue, Empty   # Empty encore importe pour compat si besoin
 
@@ -1670,6 +1671,36 @@ class MultiClientServer:
         if len(text) > max_chars:
             text = "...\n" + text[-max_chars:]
         return True, text
+
+    # --- stockage / diagnostic ----------------------------------------------
+    def storage_status(self):
+        """[FIX v23] Occupation de Dumps/ et espace disque libre (pour /status)."""
+        files = 0
+        size = 0
+        try:
+            with os.scandir(DUMP_DIR) as it:
+                for entry in it:
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            files += 1
+                            size += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        free = total = None
+        try:
+            usage = shutil.disk_usage(DUMP_DIR if os.path.isdir(DUMP_DIR) else ".")
+            free, total = usage.free, usage.total
+        except OSError:
+            pass
+        return {
+            "dumps_dir": DUMP_DIR,
+            "dumps_files": files,
+            "dumps_size_bytes": size,
+            "disk_free_bytes": free,
+            "disk_total_bytes": total,
+        }
 
     # --- boucle CLI serveur -------------------------------------------------
     def cli_loop(self):

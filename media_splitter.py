@@ -31,6 +31,11 @@ def is_video_path(path):
     return Path(path).suffix.lower() in VIDEO_EXTENSIONS
 
 
+def ffmpeg_available():
+    """Vrai si ffmpeg ET ffprobe sont installes (segments video lisibles)."""
+    return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
 def split_binary(path, max_bytes):
     """Decoupe un fichier en parties binaires <= max_bytes.
 

@@ -50,6 +50,7 @@ from media_splitter import (
     DEFAULT_MAX_UPLOAD_BYTES,
     PHOTO_SAFE_BYTES,
     cleanup_plan,
+    ffmpeg_available,
     prepare_for_telegram,
     reassembly_hint,
 )
@@ -580,6 +581,13 @@ class EbolaBot:
             lines.append(f"Client actif : {label} ({active.get('client_id') or '?'})")
         else:
             lines.append("Client actif : aucun")
+        if "dumps_files" in st:
+            lines.append(f"Fichiers Dumps : {st.get('dumps_files', 0)} "
+                         f"({format_size(st.get('dumps_size_bytes', 0))})")
+        if st.get("disk_free_bytes") is not None:
+            lines.append(f"Espace disque libre : {format_size(st['disk_free_bytes'])}")
+        lines.append("Découpage vidéo ffmpeg : "
+                     + ("disponible" if ffmpeg_available() else "absent (parties binaires)"))
         if st.get("last_error"):
             lines.append(f"Dernière erreur : {st['last_error']}")
         return "\n".join(lines)

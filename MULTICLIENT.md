@@ -598,13 +598,17 @@ abandonnés sont supprimés après `EBOLARAT_FILE_TTL` (600 s), l'historique par
 session conserve jusqu'à `EBOLARAT_HISTORY_MAX_CHARS` (2000) caractères par
 entrée, le token est comparé à temps constant et `EBOLARAT_REQUIRE_TOKEN=1`
 refuse de démarrer si `EBOLARAT_TOKEN` est vide. Commande CLI `pending` pour
-afficher le nombre de commandes en attente.
+afficher le nombre de commandes en attente. `/status` affiche aussi l'occupation
+de `Dumps/`, l'espace disque libre et la disponibilité de `ffmpeg`/`ffprobe`.
 
 Sécurité : allowlist stricte `TELEGRAM_ADMIN_IDS`, vérification de `from.id` sur
 chaque message/clic, token uniquement en variable d'environnement/`.env` non
 commité, journalisation des actions. `TELEGRAM_NOTIFY_SESSIONS=1` active les
 notifications de connexion/déconnexion (désactivé par défaut pour éviter le spam
-en cas de reconnexions fréquentes).
+en cas de reconnexions fréquentes). Le protocole TCP n'est pas chiffré : depuis
+Internet, faire transiter le port 3389 dans un tunnel **WireGuard** ou **SSH**
+(`ssh -L`/VPN) et activer `EBOLARAT_REQUIRE_TOKEN=1` avec un token long identique
+dans l'APK (`config.TOKEN`).
 
 #### VPS / accès depuis Internet
 
@@ -655,6 +659,7 @@ unlabel <nom>             Supprime un label
 bye <ref>                 Deconnecte un client (#n, label, sessionId, clientId)
 bye client <clientId>     Deconnecte un client par clientId
 active                    Affiche le terminal actif
+pending                   Nombre de commandes en attente de reconnexion client
 logs <ref>|active         Historique isole d'une session
 raw <commande>            Envoie une commande reservee (ex: help, clear, exit) au client actif
 clear                     Efface l'ecran

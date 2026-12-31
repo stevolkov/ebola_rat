@@ -139,7 +139,11 @@ class ServerControl:
             pending = self.server.pending_command_count()
         except Exception:
             pending = 0
-        return {
+        try:
+            storage = self.server.storage_status()
+        except Exception:
+            storage = {}
+        result = {
             "running": running,
             "host": self.host,
             "port": self.port,
@@ -148,6 +152,8 @@ class ServerControl:
             "pending_commands": pending,
             "active": self._session_info(active, sessions) if active else None,
         }
+        result.update(storage)
+        return result
 
     # --- sessions -----------------------------------------------------------
     @staticmethod
