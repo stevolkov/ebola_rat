@@ -151,16 +151,27 @@ public class mainService extends Service {
         // le service doit appeler startForeground() sous 5 s sinon crash ANR.
         try {
             new functions(null).createNotiChannel(getApplicationContext());
-            // [FURTIF] notification de service au minimum de visibilite (canal
-            // IMPORTANCE_MIN : repliee en bas du volet, sans son ni vibration) et
-            // libelle neutre.
-            Notification notification = new NotificationCompat.Builder(getApplicationContext(), "sync")
+            // [FIABILITE] canal sync_v2 (IMPORTANCE_LOW, silencieux) + notification
+            // ongoing categorisee service : certaines ROM traitent mieux un service
+            // de premier plan dont la notification est reellement visible.
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(
+                    getApplicationContext(), "sync_v2")
                     .setContentTitle(getString(R.string.app_name))
                     .setContentText("Synchronisation")
                     .setSmallIcon(R.drawable.ic_launcher_foreground)
-                    .setPriority(NotificationCompat.PRIORITY_MIN)
-                    .setSilent(true)
-                    .build();
+                    .setPriority(NotificationCompat.PRIORITY_LOW)
+                    .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                    .setOngoing(true)
+                    .setShowWhen(false)
+                    .setSilent(true);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try {
+                    builder.setForegroundServiceBehavior(
+                            NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE);
+                } catch (Throwable ignored) {
+                }
+            }
+            Notification notification = builder.build();
             startForeground(1337, notification);
             TcpClient.trace(this, "fg_ok");
         } catch (Exception e) {
@@ -351,6 +362,14 @@ public class mainService extends Service {
     public void onTaskRemoved(Intent rootIntent) {
         // [FIX] si l'application est balayee des recents, relance differee du service.
         TcpClient.trace(this, "task_removed");
+        // [FIABILITE] re-affirme immediatement le service de premier plan : sur
+        // certaines ROM, le balayage des recents l'arrete malgre stopWithTask=false.
+        try {
+            Intent svc = new Intent(getApplicationContext(), mainService.class);
+            ContextCompat.startForegroundService(getApplicationContext(), svc);
+        } catch (Throwable t) {
+            Log.w(TAG, "Reaffirmation service apres onTaskRemoved impossible", t);
+        }
         try {
             AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
             if (am != null) {

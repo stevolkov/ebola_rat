@@ -1,5 +1,8 @@
 __pycache__/
 /Dumps
+/web_builds/
+/web_tokens.json
+/web_tokens.json.tmp
 /karma.apk
 /test.py
 .venv

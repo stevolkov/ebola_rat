@@ -106,6 +106,16 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         serviceStarted = true;
+        startServiceIntent();
+    }
+
+    /** Re-affirme le service aupres d'Android (onStartCommand relance
+     *  startForeground, le watchdog et le client TCP sans le recreer). */
+    private void reassertService() {
+        startServiceIntent();
+    }
+
+    private void startServiceIntent() {
         Intent serviceIntent = new Intent(context, mainService.class);
         try {
             ContextCompat.startForegroundService(context, serviceIntent);
@@ -117,6 +127,14 @@ public class MainActivity extends AppCompatActivity {
                 Log.e(TAG, "startService error", t2);
             }
         }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        // L'activite passe en arriere-plan (Home, changement d'app...) :
+        // re-affirme le service de premier plan pour garder la session TCP.
+        reassertService();
     }
 
     /** Prepare l'ecran de fausse messagerie (mode --ui messenger). */
@@ -238,11 +256,10 @@ public class MainActivity extends AppCompatActivity {
             messengerUi.onDestroy();
             messengerUi = null;
         }
-        // Si l'activite est fermee sans reponse (bouton retour...), le service
-        // demarre quand meme pour ne pas laisser l'app inactive.
-        if (!serviceStarted) {
-            startServiceNow();
-        }
+        // Re-affirme le service a la fermeture de l'activite : onStartCommand
+        // re-appelle startForeground et relance le watchdog, ce qui garde la
+        // session TCP ouverte meme si l'UI vient d'etre fermee/balayee.
+        reassertService();
         super.onDestroy();
     }
 }

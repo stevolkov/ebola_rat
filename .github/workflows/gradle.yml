@@ -21,11 +21,13 @@ jobs:
       - name: Install bot dependencies
         run: pip install -r requirements-bot.txt
       - name: Compile check
-        run: python -m py_compile multiclient_server.py ebolarat.py utils.py telegram_control.py media_splitter.py ebolarat_bot.py test_build_options.py
+        run: python -m py_compile multiclient_server.py ebolarat.py utils.py telegram_control.py media_splitter.py ebolarat_bot.py bot_supervisor.py ebolarat_web.py web_console.py token_store.py test_build_options.py test_web_console.py
       - name: Multiclient tests
         run: python test_multiclient.py
       - name: Bot tests
         run: python test_bot_control.py
+      - name: Web console tests
+        run: python test_web_console.py
       - name: Build options tests
         run: python test_build_options.py
 

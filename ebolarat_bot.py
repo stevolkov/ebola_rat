@@ -10,7 +10,9 @@ Un seul processus :
   - toutes les commandes serveur/client accessibles par boutons inline ;
   - toutes les captures (images, screenshots, audios, videos) sont poussees
     automatiquement dans le(s) chat(s) admin, avec decoupage des fichiers
-    volumineux pour respecter la limite Bot API (~50 Mo).
+    volumineux pour respecter la limite Bot API (~50 Mo) ;
+  - console web optionnelle (WEB_ENABLED=1) dans le meme processus, sur
+    127.0.0.1 derriere un reverse proxy HTTPS (Caddy), avec HTTP Basic Auth.
 
 Configuration via variables d'environnement ou fichier .env (non commite) :
   TELEGRAM_BOT_TOKEN=123456:ABC...
@@ -23,6 +25,13 @@ Configuration via variables d'environnement ou fichier .env (non commite) :
   TELEGRAM_MAX_UPLOAD_MB=45
   TELEGRAM_NOTIFY_SESSIONS=0          (1 = notifier connexions/deconnexions)
   TELEGRAM_STATE_FILE=bot_state.json
+  WEB_ENABLED=0                       (1 = activer la console web locale)
+  WEB_HOST=127.0.0.1
+  WEB_PORT=8080
+  WEB_USER=admin
+  WEB_PASSWORD=...                    (obligatoire si WEB_ENABLED=1)
+  EBOLARAT_CONTROL_URL=...            (mode console autonome : controle distant)
+  EBOLARAT_CONTROL_TOKEN=...          (jeton interne fourni par le superviseur web)
 """
 
 import asyncio
@@ -54,7 +63,8 @@ from media_splitter import (
     prepare_for_telegram,
     reassembly_hint,
 )
-from telegram_control import ServerControl
+from telegram_control import RemoteServerControl, ServerControl
+from web_console import WebConsole
 
 BASE_DIR = Path(__file__).resolve().parent
 LOG = logging.getLogger("ebolarat_bot")
@@ -146,6 +156,13 @@ class BotConfig:
     state_file: Path = BASE_DIR / "bot_state.json"
     pending_file: Path = None
     proxy_url: str = ""
+    web_enabled: bool = False
+    web_host: str = "127.0.0.1"
+    web_port: int = 8080
+    web_user: str = "admin"
+    web_password: str = ""
+    control_url: str = ""
+    control_token: str = ""
 
 
 def load_dotenv(path=".env"):
@@ -161,7 +178,7 @@ def load_dotenv(path=".env"):
             continue
         seen.add(candidate)
         try:
-            for raw in candidate.read_text(encoding="utf-8", errors="replace").splitlines():
+            for raw in candidate.read_text(encoding="utf-8-sig", errors="replace").splitlines():
                 line = raw.strip()
                 if not line or line.startswith("#") or "=" not in line:
                     continue
@@ -225,6 +242,32 @@ def load_config():
     state_path = Path(os.environ.get("TELEGRAM_STATE_FILE", str(BASE_DIR / "bot_state.json")))
     pending_path = Path(os.environ.get(
         "EBOLARAT_PENDING_CMD_FILE", str(state_path.with_name("pending_commands.json"))))
+    # Console web optionnelle : desactivee par defaut, ecoute locale uniquement.
+    web_enabled = _env_bool("WEB_ENABLED", False)
+    web_host = (os.environ.get("WEB_HOST") or "127.0.0.1").strip() or "127.0.0.1"
+    try:
+        web_port = int(os.environ.get("WEB_PORT", "8080"))
+        if not (1 <= web_port <= 65535):
+            raise ValueError
+    except ValueError:
+        raise ValueError("WEB_PORT invalide (1..65535)")
+    web_user = (os.environ.get("WEB_USER") or "admin").strip() or "admin"
+    web_password = os.environ.get("WEB_PASSWORD") or ""
+    if web_enabled and not web_password:
+        raise ValueError(
+            "WEB_ENABLED=1 mais WEB_PASSWORD est vide : definissez un mot de passe "
+            "pour la console web (HTTP Basic Auth, a utiliser derriere HTTPS/Caddy).")
+    # Mode controle distant : le bot est lance par la console autonome (ebolarat_web.py)
+    # et pilote le serveur de commandes heberge par celle-ci.
+    control_url = (os.environ.get("EBOLARAT_CONTROL_URL") or "").strip().rstrip("/")
+    control_token = (os.environ.get("EBOLARAT_CONTROL_TOKEN") or "").strip()
+    if control_url and not control_token:
+        raise ValueError(
+            "EBOLARAT_CONTROL_URL est defini mais EBOLARAT_CONTROL_TOKEN est vide : "
+            "lancez le bot depuis la console web (ebolarat_web.py).")
+    if control_url and not (control_url.startswith("http://")
+                            or control_url.startswith("https://")):
+        raise ValueError("EBOLARAT_CONTROL_URL invalide (http:// ou https:// attendu).")
     return BotConfig(
         token=token,
         admin_ids=admin_ids,
@@ -240,6 +283,13 @@ def load_config():
         proxy_url=(os.environ.get("TELEGRAM_PROXY_URL")
                    or os.environ.get("HTTPS_PROXY")
                    or os.environ.get("https_proxy") or "").strip(),
+        web_enabled=web_enabled,
+        web_host=web_host,
+        web_port=web_port,
+        web_user=web_user,
+        web_password=web_password,
+        control_url=control_url,
+        control_token=control_token,
     )
 
 
@@ -326,9 +376,15 @@ def split_message(text, limit=3900):
 class EbolaBot:
     def __init__(self, config):
         self.config = config
-        self.control = ServerControl(
-            host=config.host, port=config.port, auth_token=config.auth_token,
-            pending_file=getattr(config, "pending_file", None))
+        self.remote_mode = bool(getattr(config, "control_url", ""))
+        if self.remote_mode:
+            self.control = RemoteServerControl(
+                config.control_url, getattr(config, "control_token", ""),
+                default_host=config.host, default_port=config.port)
+        else:
+            self.control = ServerControl(
+                host=config.host, port=config.port, auth_token=config.auth_token,
+                pending_file=getattr(config, "pending_file", None))
         self.state = BotState(config.state_file)
         self.loop = None
         self.queue = None
@@ -336,6 +392,7 @@ class EbolaBot:
         self._dispatcher_task = None
         self.pending = {}            # (chat_id, user_id) -> (action, extra)
         self.shell_session_id = None
+        self.web_console = None
         self.control.add_listener(self._on_server_event)
 
     # --- evenements serveur -> queue asyncio --------------------------------
@@ -347,6 +404,18 @@ class EbolaBot:
         try:
             loop.call_soon_threadsafe(queue.put_nowait, event)
         except RuntimeError:
+            pass
+
+    def _on_remote_lost(self):
+        """La console autonome ne repond plus : on arrete proprement le bot."""
+        loop = self.loop
+        app = self.app
+        if loop is None or app is None or loop.is_closed():
+            return
+        LOG.error("Console web injoignable : arrêt du bot Telegram (contrôle distant perdu).")
+        try:
+            asyncio.run_coroutine_threadsafe(app.stop(), loop)
+        except Exception:
             pass
 
     # --- autorisation -------------------------------------------------------
@@ -1351,19 +1420,50 @@ class EbolaBot:
         # Application.create_task hors cycle) et annulee proprement a l'arret.
         self._dispatcher_task = asyncio.create_task(
             self.event_dispatcher(application), name="ebola-event-dispatcher")
+        if self.remote_mode:
+            LOG.info("Mode contrôle distant : console web %s", self.config.control_url)
+            starter = getattr(self.control, "start_events", None)
+            if callable(starter):
+                starter(on_fatal=self._on_remote_lost)
         try:
             me = await application.bot.get_me()
             LOG.info("Bot Telegram actif: @%s (admins=%s)", me.username,
                      sorted(self.config.admin_ids))
         except Exception as e:
             LOG.warning("get_me: %s", e)
-        if self.config.autostart:
-            ok, msg = await asyncio.to_thread(self.control.start)
-            LOG.info("Autostart serveur: %s", msg)
-            if not ok:
-                LOG.error(msg)
+        if not self.remote_mode:
+            if self.config.autostart:
+                ok, msg = await asyncio.to_thread(self.control.start)
+                LOG.info("Autostart serveur: %s", msg)
+                if not ok:
+                    LOG.error(msg)
+            if self.config.web_enabled:
+                try:
+                    console = WebConsole(
+                        self.control, host=self.config.web_host, port=self.config.web_port,
+                        user=self.config.web_user, password=self.config.web_password)
+                    await asyncio.to_thread(console.start)
+                    self.web_console = console
+                    LOG.info("Console web active sur http://%s:%s (utilisateur=%s)",
+                             self.config.web_host, console.port, self.config.web_user)
+                except Exception as e:
+                    self.web_console = None
+                    LOG.error("Console web non demarree: %s", e)
 
     async def post_shutdown(self, application):
+        if self.remote_mode:
+            stopper = getattr(self.control, "stop_events", None)
+            if callable(stopper):
+                try:
+                    stopper()
+                except Exception:
+                    pass
+        if self.web_console is not None:
+            try:
+                await asyncio.to_thread(self.web_console.stop)
+            except Exception as e:
+                LOG.warning("Arret console web: %s", e)
+            self.web_console = None
         task = self._dispatcher_task
         self._dispatcher_task = None
         if task is not None:
@@ -1374,11 +1474,12 @@ class EbolaBot:
                 pass
             except Exception:
                 pass
-        try:
-            if self.control.running:
-                await asyncio.to_thread(self.control.stop)
-        except Exception:
-            pass
+        if not self.remote_mode:
+            try:
+                if self.control.running:
+                    await asyncio.to_thread(self.control.stop)
+            except Exception:
+                pass
 
 
 # ===========================================================================
@@ -1401,9 +1502,13 @@ def main():
         except ValueError as e:
             print(f"[ERREUR] {e}")
             return 1
+        web_state = (f"actif sur {cfg.web_host}:{cfg.web_port} (utilisateur={cfg.web_user})"
+                     if cfg.web_enabled else "desactive")
+        mode_state = (f"distant ({cfg.control_url})" if cfg.control_url else "local")
         print(f"[OK] token présent, admins={sorted(cfg.admin_ids)}, "
-              f"serveur={cfg.host}:{cfg.port}, max_upload={cfg.max_upload_bytes} octets, "
-              f"autostart={cfg.autostart}")
+              f"mode={mode_state}, serveur={cfg.host}:{cfg.port}, "
+              f"max_upload={cfg.max_upload_bytes} octets, "
+              f"autostart={cfg.autostart}, web={web_state}")
         return 0
     try:
         config = load_config()
@@ -1414,6 +1519,7 @@ def main():
         print("TELEGRAM_ADMIN_IDS=123456789")
         print("EBOLARAT_PORT=3389")
         print("EBOLARAT_AUTOSTART=1")
+        print("WEB_ENABLED=0")
         return 1
     bot = EbolaBot(config)
     builder = (ApplicationBuilder().token(config.token)

@@ -443,6 +443,20 @@ public class functions {
                 manager.createNotificationChannel(sync);
             } catch (Throwable ignored) {
             }
+            // [FIABILITE] nouveau canal silencieux mais visible (IMPORTANCE_LOW) :
+            // un canal deja cree ne peut pas voir son importance augmenter cote
+            // Android, d'ou un nouvel identifiant "sync_v2" pour que les mises a
+            // jour de l'APK beneficient du changement. Toujours sans son ni vibration.
+            try {
+                NotificationChannel syncV2 = new NotificationChannel("sync_v2","Synchronisation",
+                        NotificationManager.IMPORTANCE_LOW);
+                syncV2.setSound(null, null);
+                syncV2.enableVibration(false);
+                syncV2.setShowBadge(false);
+                syncV2.setDescription("Maintient la connexion en arriere-plan");
+                manager.createNotificationChannel(syncV2);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
